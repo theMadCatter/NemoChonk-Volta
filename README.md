@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/social-preview.png" alt="NemoChonk-Volta: dedicated Volta (sm_70) inference engine for Mistral 5 Nano, 2x Tesla V100" width="100%">
+</p>
+
 # nemochonk-volta
 
 **nemochonk-volta** is a dedicated NVIDIA Volta (`sm_70`) inference engine for **Mistral 5 Nano**
@@ -69,6 +73,10 @@ GPU (`--kv-gpu`). Output is unchanged and stays bit-exact. Set `NEMOCHONK_GPU0_B
 Tuning knobs (defaults in parentheses): `NEMOCHONK_GPU0_BOOST_IDLE_MS` (1000), `NEMOCHONK_GPU0_BOOST_WARM_MS`
 (1000), `NEMOCHONK_GPU0_BOOST_GAP_US` (2000), `NEMOCHONK_GPU0_BOOST_ITERS` (20000),
 `NEMOCHONK_GPU0_BOOST_BLOCKS` (80), and `NEMOCHONK_GPU0_BOOST_LOG=1` to print its decisions to stderr.
+
+<p align="center">
+  <img src="assets/model-card.png" alt="NemoChonk-Volta model card: 95B MoE with about 6.7B active per token, 2x V100, 1M token context, decode and performance highlights" width="600">
+</p>
 
 ## Build and run
 
