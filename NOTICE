@@ -1,0 +1,50 @@
+# NOTICE and third-party attribution
+
+nemochonk-volta is a dedicated NVIDIA Volta (sm_70) inference engine for
+Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview). It is built inside a source
+tree inherited from earlier MIT-licensed projects, and it vendors several
+third-party libraries. Their license texts are kept in the tree as listed below.
+
+## Upstream code this tree is derived from
+
+| Component | Origin | License | License file |
+| --- | --- | --- | --- |
+| llama.cpp / ggml sources (src/, ggml/, common/, include/, tools/server, tools/ui, vendor/) | ggml-org/llama.cpp and contributors (see AUTHORS) | MIT, Copyright (c) 2023-2026 The ggml authors | LICENSE |
+| fn/ Volta engine scaffold, FNFL runtime, borrowed ggml CPU code | Chinook (github.com/danexpo/chinook) and FNFL (github.com/bitexploder/fnfl-v100) | MIT | LICENSE |
+| tools/ui (llama.cpp web UI, SvelteKit) | ggml-org/llama.cpp | MIT | LICENSE; bundled JS vendors below |
+
+## Vendored third-party libraries
+
+| Path | Project | License | License file |
+| --- | --- | --- | --- |
+| vendor/cpp-httplib | cpp-httplib, Copyright (c) 2017 yhirose | MIT | vendor/cpp-httplib/LICENSE |
+| vendor/nlohmann | nlohmann/json, Copyright (c) 2013-2025 Niels Lohmann | MIT | licenses/LICENSE-jsonhpp |
+| vendor/miniaudio | miniaudio, Copyright 2026 David Reid | Public domain (Unlicense) or MIT-0 | notice inside vendor/miniaudio/miniaudio.h |
+| vendor/stb | stb_image | MIT or Public domain | notice inside vendor/stb/stb_image.h |
+| vendor/sheredom | subprocess.h | Public domain (Unlicense) | notice inside vendor/sheredom/subprocess.h |
+| vendor/hash/xxhash | xxHash, Copyright (c) 2012-2021 Yann Collet | BSD 2-Clause | vendor/hash/xxhash/LICENSE |
+| vendor/hash/sha256 | SHA-256 by Igor Pavlov | Public domain | vendor/hash/sha256/LICENSE |
+| vendor/hash/sha1 | SHA-1 | Public domain | notice inside vendor/hash/sha1/ |
+| vendor/hash/rotate-bits | rotate-bits, Copyright (c) 2021 William Casarin | MIT | vendor/hash/rotate-bits/LICENSE.md |
+| tools/ui/src/lib/vendors/big-integer | big-integer | Public domain (Unlicense) | tools/ui/src/lib/vendors/big-integer/LICENSE |
+| tools/ui/src/lib/vendors/decimal.js | decimal.js, Copyright (c) 2025 Michael Mclaughlin | MIT | tools/ui/src/lib/vendors/decimal.js/LICENCE.md |
+| tools/ui/src/lib/vendors/nerdamer-prime | nerdamer, Copyright (c) 2023 together-science | MIT | tools/ui/src/lib/vendors/nerdamer-prime/LICENSE |
+
+## Model weights
+
+The model weights are NOT part of this repository, and no model weights or GGUF
+files are included in it. Mistral 5 Nano
+(mistralai/NemoChonk-Nano-95B-A7B-Preview) is released by Mistral under the
+"Mistral 5 Ecosystem Open-Weight License" (a modified MIT license), which
+users must accept and follow separately. See QUICKSTART.md for how to obtain
+and convert the weights.
+
+## License of the nemochonk-volta code
+
+The nemochonk-volta additions (the dedicated Volta engine in fn/nemochonk/,
+tools/fnfl-nemochonk-server/, tools/fnfl-nemochonk-parity/ and related changes)
+are Copyright (c) 2026 Chris - KD0CQ and are licensed under the MIT License,
+the same license as the upstream code. The root LICENSE file carries both the
+nemochonk-volta and the upstream ggml/llama.cpp MIT copyright notices. The
+Chinook (github.com/danexpo/chinook) and FNFL (github.com/bitexploder/fnfl-v100)
+code this tree inherits is MIT-licensed as well; see the table above.

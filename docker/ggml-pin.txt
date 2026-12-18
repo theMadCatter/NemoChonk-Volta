@@ -1,0 +1,21 @@
+# Pinned build input for --fnfl-vision-host (the host CPU projector encoder).
+#
+# What: the `ggml` subtree of upstream llama.cpp, i.e. everything under ggml/ at this commit.
+# Where: https://github.com/ggml-org/llama.cpp commit
+#        0f72a8695adfe759481a4e2f46b440e71fd255f2 -- "jinja : fix negative string indexing
+#        (#33370)", committed 2026-11-30. ggml project version 1.1.1.
+# Licence: MIT (upstream llama.cpp/ggml). Renaming its symbols with objcopy does not change that.
+#
+# Two digests, because the tar we build from is a packaging artifact and a stranger will make their own:
+#   tree digest  sha256 over "find . -type f | sort | xargs -d'\n' sha256sum | sha256sum" of the
+#                extracted subtree (1672 files). This is what tools/get-ggml.sh verifies, so it does
+#                not care how the archive was made or what gzip did.
+#   tar md5      the exact file used for fnfl:0.5.0-host.7 through .9 on our box.
+#                That hand-packed tar held one file more than upstream's ggml/ (1673), so its tree digest
+#                (2b5db998...) could never be reproduced by tools/get-ggml.sh from github; the digest above is
+#                git archive of ggml-org/llama.cpp@0f72a86:ggml (1672 files). build-ggml-cpu.sh writes ggml.pc.in.
+tree_digest_sha256 3db7c965909d71dfa41b7eb3c3899ca0ff5b13c1fc22b36861c7d37d2bda4645
+tree_files           1672
+tar_name           ggml-0f72a86.tgz
+tar_bytes          4248662
+tar_md5            4ea9f72acf765c256ca193c4d729d61a

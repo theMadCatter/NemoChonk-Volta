@@ -1,0 +1,66 @@
+# Build directories
+build/
+build-*/
+build_*/
+cmake-build-*/
+out/
+CMakeUserPresets.json
+compile_commands.json
+
+# Compiled objects and libraries
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+
+# Model weights (never commit)
+*.gguf
+*.safetensors
+*.bin.gguf
+*.ggml
+*.pt
+*.pth
+*.onnx
+models/*.gguf
+
+# Profiler / trace output
+*.nsys-rep
+*.qdrep
+*.qdstrm
+*.ncu-rep
+*.sqlite
+*.sqlite3
+*.nvvp
+prof/
+profiles/
+
+# Logs and benchmark output
+*.log
+logs/
+bench/
+bench-*/
+bench_*/
+results/
+*.csv.tmp
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+.cache/
+
+# Pinned ggml source fetched by tools/get-ggml.sh / tools/build-ggml-cpu.sh
+ggml-*.tgz
+build-fnflggml/
