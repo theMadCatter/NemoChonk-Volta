@@ -226,16 +226,13 @@ add_subdirectory(src)
 
 add_subdirectory(vendor)
 
-if (LLAMA_BUILD_COMMON)
-    add_subdirectory(common)
-endif()
-
-# FNFL: our engine (fn/), Flash-Next on CUDA only, with its own kernels
+# nemochonk-volta: the Volta engine (fn/nemochonk) and the borrowed GGUF reader (fn/borrowed)
 if (NOT LLAMA_USE_SYSTEM_GGML)
     add_subdirectory(fn)
 endif()
 
-if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
+# nemochonk-volta: parity/benchmark tool and OpenAI-compatible server
+if (LLAMA_BUILD_TOOLS)
     add_subdirectory(tools)
 endif()
 
@@ -252,8 +249,7 @@ set(LLAMA_LIB_INSTALL_DIR     ${CMAKE_INSTALL_LIBDIR}     CACHE PATH "Location o
 set(LLAMA_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location of binary  files")
 
 set(LLAMA_PUBLIC_HEADERS
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-cpp.h)
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama.h)
 
 set_target_properties(llama
     PROPERTIES
@@ -261,9 +257,6 @@ set_target_properties(llama
 
 install(TARGETS llama LIBRARY PUBLIC_HEADER)
 
-if (LLAMA_BUILD_COMMON)
-    install(TARGETS llama-common LIBRARY)
-endif()
 
 configure_package_config_file(
         ${CMAKE_CURRENT_SOURCE_DIR}/cmake/llama-config.cmake.in

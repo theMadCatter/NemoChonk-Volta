@@ -1,6 +1,6 @@
 # Nemochonk-Volta Architecture & Engineering Specification
 
-Dedicated Volta (`sm_70`) inference engine for **Mistral 5 Nano** (`nemochonk`, 95.2B total / 6.7B active parameters, `MXFP4` MoE + `Q8_0` trunk + optional depth-3 MTP head), built on Chinook's MIT-licensed `fn/` Volta infrastructure (`fn/runtime`, `fn/xchg`, `fn/borrowed`, `fn/kernels`, `fn/glue`).
+Dedicated Volta (`sm_70`) inference engine for **Mistral 5 Nano** (`nemochonk`, 95.2B total / 6.7B active parameters, `MXFP4` MoE + `Q8_0` trunk + optional depth-3 MTP head), built with the MIT-licensed GGUF reader borrowed from Chinook / FNFL (`fn/borrowed/`) and the llama.cpp tokenizer.
 
 ---
 

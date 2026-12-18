@@ -126,7 +126,7 @@ struct fnfl_config {
     // --fnfl-split-port P). Up to eight slots in two pipelined groups. split_commit, split_digest (--fnfl-split-commit,
     // --fnfl-split-digest): X-HELLO's source commit and device-code digest, the launch script's
     int32_t                                          split_layer = 0;
-    std::string                                      split_addr  = "10.25.0.2";
+    std::string                                      split_addr;  // follower address of the inherited two-box split (unused by nemochonk)
     int32_t                                          split_port  = 13371;
     std::string                                      split_commit;
     std::string                                      split_digest;

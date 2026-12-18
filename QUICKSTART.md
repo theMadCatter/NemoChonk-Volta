@@ -57,20 +57,9 @@ avoid uploaders known for tampered GGUFs.
         -DGGML_CUDA=OFF
     cmake --build build --target fnfl-nemochonk-server fnfl-nemochonk-parity fnfl-nemochonk-test -j
 
-Binaries land in build/bin/. The checked-in fnfl CMake preset pins gcc-14 and
-Ninja, which are not required; the explicit commands above use the system compiler and Make.
-
-Two build dependencies are easy to miss (configure stops with an error without them):
-
-- **UCX development files** (pkg-config module ucx). On Ubuntu/Debian: sudo apt install libucx-dev.
-  If UCX is installed in a non-standard prefix, point PKG_CONFIG_PATH at its pkgconfig directory.
-- **The pinned, symbol-prefixed CPU ggml** used by the inherited host-vision code
-  (fnfl-vision-cpu). Build it once with the bundled script, which fetches the pinned
-  upstream ggml source (needs internet and objcopy from binutils):
-
-      tools/build-ggml-cpu.sh            # installs into ./build-fnflggml
-
-  then add -DFNFL_GGML_DIR=$PWD/build-fnflggml to the cmake configure line above.
+Binaries land in build/bin/. `cmake --build build -j` builds the same three targets.
+No extra libraries beyond the CUDA toolkit are needed (UCX and the separate pinned ggml
+build used by the inherited Chinook code are no longer required).
 
 ## 4. Run the OpenAI-compatible server
 

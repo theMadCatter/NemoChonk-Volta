@@ -61,6 +61,3 @@ venv/
 .DS_Store
 .cache/
 
-# Pinned ggml source fetched by tools/get-ggml.sh / tools/build-ggml-cpu.sh
-ggml-*.tgz
-build-fnflggml/
