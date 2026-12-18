@@ -34,7 +34,7 @@ and convert the weights.
 
 The nemochonk-volta additions (the dedicated Volta engine in fn/nemochonk/,
 tools/fnfl-nemochonk-server/, tools/fnfl-nemochonk-parity/ and related changes)
-are Copyright (c) 2026 Chris - KD0CQ and are licensed under the MIT License,
+are Copyright (c) 2026 Defiantic LLC and are licensed under the MIT License,
 the same license as the upstream code. The root LICENSE file carries both the
 nemochonk-volta and the upstream ggml/llama.cpp MIT copyright notices. The
 Chinook and FNFL code this tree borrows from is MIT-licensed as well.

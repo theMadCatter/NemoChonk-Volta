@@ -110,7 +110,7 @@ behind your own authenticated proxy.
 
 ## License
 
-MIT, including the nemochonk-volta additions (Copyright (c) 2026 Chris - KD0CQ). See [LICENSE](LICENSE)
+MIT, including the nemochonk-volta additions (Copyright (c) 2026 Defiantic LLC). See [LICENSE](LICENSE)
 and [NOTICE](NOTICE).
 
 **Model weights are not included.** No weights or GGUF files are in this repository. Mistral 5 Nano is

@@ -103,6 +103,6 @@ Single-GPU kernel tests: ./build/bin/fnfl-nemochonk-test
 
 ## 6. License
 
-MIT, including the nemochonk-volta additions (Copyright (c) 2026 Chris - KD0CQ); see LICENSE and NOTICE.
+MIT, including the nemochonk-volta additions (Copyright (c) 2026 Defiantic LLC); see LICENSE and NOTICE.
 Model weights are not included in this repository and are covered separately by the
 Mistral 5 Ecosystem Open-Weight License.
