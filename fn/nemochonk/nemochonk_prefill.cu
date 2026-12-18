@@ -2238,4 +2238,22 @@ void launch_p2p_allreduce_batch_f32(
     k_p2p_signal_and_wait<<<1, 32, 0, stream>>>(peer_flag, own_flag, epoch + 1);
 }
 
+// ---- GPU 0 boost keep-alive kernel -----------------------------------------------------------------------
+// Pure register arithmetic on a private buffer; never reads or writes engine state, so it cannot change outputs.
+__global__ void k_gpu0_boost_keepalive(float * buf, int n, long long iters) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float x = 1.0f + (float) (i & 1023) * 1e-3f;
+    float y = 0.5f;
+    for (long long k = 0; k < iters; ++k) {
+        x = fmaf(x, 0.9999999f, 1e-7f);
+        y = fmaf(y, 0.9999998f, 2e-7f);
+    }
+    if (x + y == -1.0f) buf[i % n] = x;   // never true; keeps the loop alive
+}
+
+void launch_gpu0_boost_keepalive(float * buf, int n, long long iters, cudaStream_t stream) {
+    int blocks = 80; if (const char * b = std::getenv("NEMOCHONK_GPU0_BOOST_BLOCKS")) blocks = std::max(1, std::atoi(b));
+    k_gpu0_boost_keepalive<<<blocks, 256, 0, stream>>>(buf, n, iters);
+}
+
 } // namespace fn::nemochonk

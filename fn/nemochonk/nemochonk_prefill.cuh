@@ -128,4 +128,7 @@ void launch_p2p_allreduce_batch_f32(
     uint32_t * peer_flag, uint32_t * own_flag, uint32_t epoch,
     int64_t n_floats, cudaStream_t stream);
 
+// GPU 0 boost keep-alive (see nemochonk_engine.cpp): busy kernel on its own low-priority stream and private buffer.
+void launch_gpu0_boost_keepalive(float * buf, int n, long long iters, cudaStream_t stream);
+
 } // namespace fn::nemochonk

@@ -20,6 +20,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 namespace fn::nemochonk {
 
@@ -423,6 +426,179 @@ struct KvCardContext {
     }
 };
 
+// ---- GPU 0 boost keep-alive ------------------------------------------------------------------------------
+// The KV/indexer card (GPU 0 in the 3-GPU layout) sits at the 1260 MHz base clock until GPU Boost ramps it to
+// 1380 MHz. The faster prefill indexer leaves that card only ~25-31% busy, so at ~125K context the ramp has not
+// started when prefill ends and decode runs ~9% slower on GPU 0 (~3% lower decode tok/s). Once boosted, the clock
+// falls back to 1260 MHz after roughly 1.5 s of idle.
+// Fix: a background host thread runs a short busy kernel on its own lowest-priority non-blocking stream on the KV
+// card, using only a private buffer. Low priority lets the engine's own kernels preempt it, so prefill is barely
+// affected. It runs during prefill so the card is at 1380 MHz when decode starts. Before a decode step, if the KV
+// card has been idle for more than ~1 s (boost likely dropped) and the preceding prefill was too short to ramp it,
+// a short warm-up runs first. The kernel never touches engine data, so outputs are unchanged.
+// Env: NEMOCHONK_GPU0_BOOST=0 disables (default on). NEMOCHONK_GPU0_BOOST_LOG=1 prints decisions to stderr.
+struct Gpu0BoostKeeper {
+    bool enabled = false;
+    bool log = false;
+    int dev = -1;
+    cudaStream_t stream = nullptr;
+    float * buf = nullptr;
+    static constexpr int BUF_N = 1 << 16;
+    std::thread th;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool run = false;       // background kernel loop active
+    bool stop = false;
+    bool in_kernel = false;
+    long long iters = 20000;            // ~0.7 ms per launch at 1260-1380 MHz
+    using clk = std::chrono::steady_clock;
+    clk::time_point last_active{};      // end of last prefill/decode activity
+    bool have_active = false;
+    clk::time_point prefill_start{};
+    bool idle_before_prefill = true;    // KV card idle > idle_ms when the current request's prefill began
+    double prefill_busy_ms = 0.0;       // wall time spent in prefill since the last decode step
+    double idle_ms = 1000.0;
+    double warm_ms = 1000.0;
+    double ramp_ms = 1500.0;            // prefill time with the keeper running that is enough to ramp the boost
+    int gap_us = 2000;                  // idle gap between keeper launches (duty cycle)
+
+    static double ms_between(clk::time_point a, clk::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    }
+    void loop() {
+        cudaSetDevice(dev);
+        std::unique_lock<std::mutex> lk(mu);
+        while (!stop) {
+            cv.wait(lk, [&] { return run || stop; });
+            if (stop) break;
+            in_kernel = true;
+            lk.unlock();
+            launch_gpu0_boost_keepalive(buf, BUF_N, iters, stream);
+            cudaStreamSynchronize(stream);
+            if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
+            lk.lock();
+            in_kernel = false;
+            cv.notify_all();
+        }
+    }
+    void init(int kv_dev) {
+        const char * e = std::getenv("NEMOCHONK_GPU0_BOOST");
+        enabled = !(e && std::atoi(e) == 0);
+        const char * l = std::getenv("NEMOCHONK_GPU0_BOOST_LOG");
+        log = l && std::atoi(l) != 0;
+        if (const char * t = std::getenv("NEMOCHONK_GPU0_BOOST_IDLE_MS")) idle_ms = std::atof(t);
+        if (const char * t = std::getenv("NEMOCHONK_GPU0_BOOST_WARM_MS")) warm_ms = std::atof(t);
+        if (const char * t = std::getenv("NEMOCHONK_GPU0_BOOST_GAP_US")) gap_us = std::atoi(t);
+        if (const char * t = std::getenv("NEMOCHONK_GPU0_BOOST_ITERS")) iters = std::atoll(t);
+        if (!enabled) return;
+        dev = kv_dev;
+        int save = 0;
+        cudaGetDevice(&save);
+        cudaSetDevice(dev);
+        int lo = 0, hi = 0;
+        cudaDeviceGetStreamPriorityRange(&lo, &hi);
+        cudaError_t e1 = cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, lo);
+        cudaError_t e2 = cudaMalloc(&buf, (size_t) BUF_N * sizeof(float));
+        cudaSetDevice(save);
+        if (e1 != cudaSuccess || e2 != cudaSuccess) {
+            std::fprintf(stderr, "[GPU0_BOOST] disabled: setup failed (%s / %s)\n", cudaGetErrorString(e1), cudaGetErrorString(e2));
+            enabled = false;
+            cudaGetLastError();
+            return;
+        }
+        th = std::thread([this] { loop(); });
+        if (log) std::fprintf(stderr, "[GPU0_BOOST] enabled on CUDA device %d (low-priority stream, priority %d)\n", dev, lo);
+    }
+    void shutdown() {
+        if (!th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            run = false;
+        }
+        cv.notify_all();
+        th.join();
+        int save = 0;
+        cudaGetDevice(&save);
+        cudaSetDevice(dev);
+        if (stream) cudaStreamDestroy(stream);
+        if (buf) cudaFree(buf);
+        cudaSetDevice(save);
+    }
+    void start() {
+        if (!enabled) return;
+        std::lock_guard<std::mutex> lk(mu);
+        run = true;
+        cv.notify_all();
+    }
+    void pause() {
+        if (!enabled) return;
+        std::unique_lock<std::mutex> lk(mu);
+        run = false;
+        cv.wait(lk, [&] { return !in_kernel; });
+    }
+    void on_prefill_begin() {
+        if (!enabled) return;
+        const auto now = clk::now();
+        if (prefill_busy_ms == 0.0) {
+            idle_before_prefill = !have_active || ms_between(last_active, now) > idle_ms;
+        }
+        prefill_start = now;
+        start();
+    }
+    void on_prefill_end() {
+        if (!enabled) return;
+        const auto now = clk::now();
+        pause();
+        prefill_busy_ms += ms_between(prefill_start, now);
+        last_active = now;
+        have_active = true;
+    }
+    void warm(double ms) {
+        int save = 0;
+        cudaGetDevice(&save);
+        cudaSetDevice(dev);
+        const auto t0 = clk::now();
+        while (ms_between(t0, clk::now()) < ms) {
+            launch_gpu0_boost_keepalive(buf, BUF_N, iters, stream);
+            cudaStreamSynchronize(stream);
+        }
+        cudaSetDevice(save);
+    }
+    void on_decode_begin() {
+        if (!enabled) return;
+        pause();
+        const auto now = clk::now();
+        const bool idle_now = !have_active || ms_between(last_active, now) > idle_ms;
+        // Warm up only if the card went idle long enough to drop the boost and the prefill since then was too
+        // short (even with the keeper) to ramp it back up.
+        const bool need = (idle_now || idle_before_prefill) && prefill_busy_ms < ramp_ms;
+        if (need) {
+            if (log) std::fprintf(stderr, "[GPU0_BOOST] idle gap: warm-up %.0f ms (prefill %.1f ms)\n", warm_ms, prefill_busy_ms);
+            warm(warm_ms);
+        }
+        prefill_busy_ms = 0.0;
+        idle_before_prefill = false;
+    }
+    void on_decode_end() {
+        if (!enabled) return;
+        last_active = clk::now();
+        have_active = true;
+    }
+};
+
+struct Gpu0DecodeBoostScope {
+    Gpu0BoostKeeper * k;
+    explicit Gpu0DecodeBoostScope(Gpu0BoostKeeper & kk) : k(&kk) { k->on_decode_begin(); }
+    ~Gpu0DecodeBoostScope() { k->on_decode_end(); }
+};
+
+struct Gpu0PrefillBoostScope {
+    Gpu0BoostKeeper * k;
+    explicit Gpu0PrefillBoostScope(Gpu0BoostKeeper & kk) : k(&kk) { k->on_prefill_begin(); }
+    ~Gpu0PrefillBoostScope() { k->on_prefill_end(); }
+};
+
 struct NemochonkEngine::Impl {
     NemochonkConfig cfg;
     int max_ctx = 4096;
@@ -432,6 +608,7 @@ struct NemochonkEngine::Impl {
     CardContext cards[2];
     KvCardContext kv;
     bool use_kv_gpu = false;
+    Gpu0BoostKeeper gpu0_boost;
     int p2p_slot = 0;
     int p2p_v4_slot = 0;
     MtpStats mstats;
@@ -1407,7 +1584,7 @@ struct NemochonkEngine::Impl {
 };
 
 NemochonkEngine::NemochonkEngine() : impl_(std::make_unique<Impl>()) {}
-NemochonkEngine::~NemochonkEngine() = default;
+NemochonkEngine::~NemochonkEngine() { if (impl_) impl_->gpu0_boost.shutdown(); }
 const NemochonkConfig & NemochonkEngine::config() const { return impl_->cfg; }
 bool NemochonkEngine::p2p_enabled() const { return impl_->use_p2p; }
 void NemochonkEngine::enable_cuda_graph(bool on) { impl_->use_cuda_graph = on && !impl_->use_kv_gpu; }
@@ -1875,6 +2052,7 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
     }
 
     ::munmap(mapped, file_size);
+    if (impl_->use_kv_gpu) impl_->gpu0_boost.init(kv_gpu);
     reset();
     return true;
 }
@@ -1901,6 +2079,7 @@ void NemochonkEngine::reset() {
 }
 
 int32_t NemochonkEngine::step_greedy(int32_t token_id, int pos) {
+    Gpu0DecodeBoostScope gpu0_boost_scope(impl_->gpu0_boost);
     impl_->hist_record(token_id, pos);
     if (impl_->use_cuda_graph && impl_->use_p2p && !impl_->prof_on) {
         const bool want_sparse = (pos >= impl_->cfg.indexer_top_k);
@@ -1948,6 +2127,8 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
     if (n_tokens <= 0) return 0;
     if (pos0 <= (int) impl_->tok_hist.size()) { impl_->tok_hist.resize((size_t) pos0); impl_->tok_hist.insert(impl_->tok_hist.end(), tokens, tokens + n_tokens); }
     if (n_tokens == 1 && pos0 == 0) return step_greedy(tokens[0], pos0);
+
+    Gpu0PrefillBoostScope gpu0_boost_scope(impl_->gpu0_boost);
 
     const auto & c = impl_->cfg;
     const int D = c.n_embd; // 3072
@@ -2466,6 +2647,7 @@ void NemochonkEngine::reset_mtp_stats() { impl_->mstats = {}; }
 MtpStats NemochonkEngine::mtp_stats() const { return impl_->mstats; }
 
 int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k, std::vector<int32_t> & out_tokens) {
+    Gpu0DecodeBoostScope gpu0_boost_scope(impl_->gpu0_boost);
     if (!impl_->cards[0].has_mtp || draft_k <= 0 || cur_pos <= 0 || cur_pos + 4 >= impl_->max_ctx) {
         int32_t nxt = step_greedy(last_tok, cur_pos);
         out_tokens.push_back(nxt);

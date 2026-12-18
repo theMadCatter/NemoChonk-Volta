@@ -53,18 +53,22 @@ Greedy decoding.
 | ~110K prompt, cold prefill | 94.0 s (about 1,170 tok/s) | OpenAI server, 110,011 token prompt |
 | ~110K prompt, warm prefix-cache hit | 0.43 s | Same prompt repeated; 109,568 tokens reused from the cache |
 | ~110K prompt, decode | about 110-111 tok/s | OpenAI server, after the ~110K prompt |
-| 125K prompt, cold prefill | 106.3 s (1,176 tok/s) | Parity tool, 125,000 token prompt, `max_ctx=131072` |
-| 125K prompt, decode (`tg128`) | 88.2 tok/s (about 91 tok/s with the GPUs fully boosted) | Same run; 64/64 bit-exact vs MTP-off, needle found |
+| 125K prompt, cold prefill | about 105.5 s (about 1,185 tok/s) | Parity tool, 125,000 token prompt, `max_ctx=131072`, KV cache on a separate GPU (`--kv-gpu`) |
+| 125K prompt, decode (`tg128`) | 91.2 tok/s | Same run; the GPU0 boost keeper keeps the KV GPU clock boosted; 64/64 bit-exact vs MTP-off, needle found |
 | 256K prompt | prefill 228.4 s (1,121 tok/s), decode 97.0 tok/s | Parity tool, 256,000 token prompt, `max_ctx=262144`; 64/64 bit-exact, needle found |
 | 512K prompt | prefill 491.1 s (1,043 tok/s), decode 92.9 tok/s | Parity tool, 512,000 token prompt, `max_ctx=524288`; 64/64 bit-exact, needle found |
 | 1M prompt | prefill 1,096.6 s (912 tok/s), decode 76.1 tok/s | Parity tool, 1,000,000 token prompt, `max_ctx=1048576`; 64/64 bit-exact, needle found |
 
 The needle is the `COBALT-V100-7394-NEBULA` retrieval check, placed near the start of the long prompt.
 
-**Known issue, fix in progress:** at 125K, decode on the current build runs at about 88 tok/s instead of
-about 91 tok/s. The cause is GPU clocks: the faster prefill leaves the first GPU too lightly loaded to
-raise its clock to full boost. Output is unaffected and stays bit-exact. A fix that keeps the clock
-boosted is being tested and is not in this repository yet.
+**GPU0 boost keeper (125K decode fix):** with a faster prefill, the KV/indexer card can be too lightly loaded
+to raise its clock to full boost before decode starts, which left 125K decode at about 88 tok/s. A low-priority
+background kernel now keeps that card busy during prefill, and a short warm-up runs before decode if the card
+has gone idle, so 125K decode is back to about 91 tok/s. It only applies when the KV cache is on a separate
+GPU (`--kv-gpu`). Output is unchanged and stays bit-exact. Set `NEMOCHONK_GPU0_BOOST=0` to turn it off.
+Tuning knobs (defaults in parentheses): `NEMOCHONK_GPU0_BOOST_IDLE_MS` (1000), `NEMOCHONK_GPU0_BOOST_WARM_MS`
+(1000), `NEMOCHONK_GPU0_BOOST_GAP_US` (2000), `NEMOCHONK_GPU0_BOOST_ITERS` (20000),
+`NEMOCHONK_GPU0_BOOST_BLOCKS` (80), and `NEMOCHONK_GPU0_BOOST_LOG=1` to print its decisions to stderr.
 
 ## Build and run
 
