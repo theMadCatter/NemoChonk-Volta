@@ -687,7 +687,7 @@ __device__ __forceinline__ void dequant_mxfp4_block_to_smem_f16(
     dq(u.w, 12);
 }
 
-__global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_up_wmma(
+__global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_up_wmma(
         const uint4 * __restrict__ qs_up,
         const uint8_t * __restrict__ e_up,
         const float * __restrict__ latent_batch,
@@ -698,42 +698,46 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_up_wmma(
     const int e = blockIdx.y;
     const int start = exp_offsets[e];
     const int end   = exp_offsets[e + 1];
-    if (start >= end) return;
+    const int p_init = start + (int) blockIdx.z * 128;
+    if (p_init >= end) return;
+    const int m_stride = (int) gridDim.z * 128;
 
     constexpr int K_PAD = 72;
     __shared__ union {
         struct {
-            half x[64][K_PAD];
-            half w[64][K_PAD];
+            half x[128][K_PAD]; // 18,432 B
+            half w[64][K_PAD];  //  9,216 B -> total 27,648 B (3 blocks/SM on V100)
         } ab;
-        float c[8][16][16];
+        float c[8][16][16];     //  8,192 B
     } smem;
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int wm   = warp >> 2;
-    const int wn   = warp & 3;
+    // 8 warps arranged 4(M) x 2(N): each warp owns 32(M) x 32(N) = 4x (16x16) accumulators!
+    const int wm   = warp >> 1; // 0..3 -> M rows wm*32 .. wm*32+31
+    const int wn   = warp & 1;  // 0..1 -> N cols wn*32 .. wn*32+31
     const int row_base = blockIdx.x * 64;
     const int nb   = D_lat >> 5;
 
-    const int w_row_local = tid >> 1;
+    const int w_row_local = tid >> 1; // 0..63 (for tid < 128)
     const int w_kb_local  = tid & 1;
     const size_t w_row_blk0 = ((size_t) e * F_exp + row_base + w_row_local) * nb;
 
-    const int x_tid = tid - 128;
-    const int x_row0 = x_tid >> 3;
-    const int x_col  = (x_tid & 7) * 8;
+    // Warps 4..7 (tid 128..255): 128 threads load 128 rows x 64 cols (8 threads/row x 8 floats -> 8 rows/thread)
+    const int x_tid  = tid - 128;
+    const int x_row0 = x_tid >> 3;      // 0..15
+    const int x_col  = (x_tid & 7) * 8; // 0, 8, ..., 56
 
-    for (int p0 = start; p0 < end; p0 += 64) {
-        const int nt = min(64, end - p0);
+    for (int p0 = p_init; p0 < end; p0 += m_stride) {
+        const int nt = min(128, end - p0);
         const int m_warp_base = wm * 32;
         const bool has_m0 = (nt > m_warp_base);
         const bool has_m1 = (nt > m_warp_base + 16);
 
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c0, c1;
-        if (has_m0) wmma::fill_fragment(c0, 0.0f);
-        if (has_m1) wmma::fill_fragment(c1, 0.0f);
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+        if (has_m0) { wmma::fill_fragment(c00, 0.0f); wmma::fill_fragment(c01, 0.0f); }
+        if (has_m1) { wmma::fill_fragment(c10, 0.0f); wmma::fill_fragment(c11, 0.0f); }
 
         for (int kb = 0; kb < nb; kb += 2) {
             if (tid < 128) {
@@ -742,7 +746,7 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_up_wmma(
             } else {
                 const int k0 = (kb << 5) + x_col;
                 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
+                for (int r = 0; r < 8; ++r) {
                     const int m = x_row0 + r * 16;
                     if (m < nt) {
                         const int tok = sorted_tok[p0 + m];
@@ -764,49 +768,49 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_up_wmma(
                 #pragma unroll
                 for (int ks = 0; ks < 64; ks += 16) {
                     wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a0, a1;
-                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b_frag;
-                    wmma::load_matrix_sync(b_frag, &smem.ab.w[wn * 16][ks], K_PAD);
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b0, b1;
+                    wmma::load_matrix_sync(b0, &smem.ab.w[wn * 32 +  0][ks], K_PAD);
+                    wmma::load_matrix_sync(b1, &smem.ab.w[wn * 32 + 16][ks], K_PAD);
                     wmma::load_matrix_sync(a0, &smem.ab.x[m_warp_base][ks], K_PAD);
-                    wmma::mma_sync(c0, a0, b_frag, c0);
+                    wmma::mma_sync(c00, a0, b0, c00);
+                    wmma::mma_sync(c01, a0, b1, c01);
                     if (has_m1) {
                         wmma::load_matrix_sync(a1, &smem.ab.x[m_warp_base + 16][ks], K_PAD);
-                        wmma::mma_sync(c1, a1, b_frag, c1);
+                        wmma::mma_sync(c10, a1, b0, c10);
+                        wmma::mma_sync(c11, a1, b1, c11);
                     }
                 }
             }
             __syncthreads();
         }
 
-        if (has_m0) {
-            wmma::store_matrix_sync(&smem.c[warp][0][0], c0, 16, wmma::mem_row_major);
+        auto store_tile = [&](wmma::fragment<wmma::accumulator, 16, 16, 16, float> & c, int m_off, int n_off) {
+            wmma::store_matrix_sync(&smem.c[warp][0][0], c, 16, wmma::mem_row_major);
             __syncwarp();
-            const int n0 = row_base + wn * 16;
-            const int m_lim = min(16, nt - m_warp_base);
+            const int n0 = row_base + n_off;
+            const int m_lim = min(16, nt - m_off);
             for (int idx = lane; idx < m_lim * 16; idx += 32) {
                 const int m = idx >> 4;
                 const int n = idx & 15;
                 float v = soft_relu_sqr(smem.c[warp][m][n], relu_clamp);
-                h_sorted[(size_t)(p0 + m_warp_base + m) * F_exp + n0 + n] = __float2half(v);
+                h_sorted[(size_t)(p0 + m_off + m) * F_exp + n0 + n] = __float2half(v);
             }
+            __syncwarp();
+        };
+
+        if (has_m0) {
+            store_tile(c00, m_warp_base, wn * 32);
+            store_tile(c01, m_warp_base, wn * 32 + 16);
         }
         if (has_m1) {
-            __syncwarp();
-            wmma::store_matrix_sync(&smem.c[warp][0][0], c1, 16, wmma::mem_row_major);
-            __syncwarp();
-            const int n0 = row_base + wn * 16;
-            const int m_lim = min(16, nt - (m_warp_base + 16));
-            for (int idx = lane; idx < m_lim * 16; idx += 32) {
-                const int m = idx >> 4;
-                const int n = idx & 15;
-                float v = soft_relu_sqr(smem.c[warp][m][n], relu_clamp);
-                h_sorted[(size_t)(p0 + m_warp_base + 16 + m) * F_exp + n0 + n] = __float2half(v);
-            }
+            store_tile(c10, m_warp_base + 16, wn * 32);
+            store_tile(c11, m_warp_base + 16, wn * 32 + 16);
         }
-        if (p0 + 64 < end) __syncthreads();
+        if (p0 + m_stride < end) __syncthreads();
     }
 }
 
-__global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_down_wmma(
+__global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_down_wmma(
         const uint4 * __restrict__ qs_dn,
         const uint8_t * __restrict__ e_dn,
         const half * __restrict__ h_sorted,
@@ -819,12 +823,14 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_down_wmma(
     const int e = blockIdx.y;
     const int start = exp_offsets[e];
     const int end   = exp_offsets[e + 1];
-    if (start >= end) return;
+    const int p_init = start + (int) blockIdx.z * 128;
+    if (p_init >= end) return;
+    const int m_stride = (int) gridDim.z * 128;
 
     constexpr int K_PAD = 72;
     __shared__ union {
         struct {
-            half x[64][K_PAD];
+            half x[128][K_PAD];
             half w[64][K_PAD];
         } ab;
         float c[8][16][16];
@@ -833,8 +839,8 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_down_wmma(
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int wm   = warp >> 2;
-    const int wn   = warp & 3;
+    const int wm   = warp >> 1;
+    const int wn   = warp & 1;
     const int row_base = blockIdx.x * 64;
     const int nb   = F_exp >> 5;
 
@@ -842,19 +848,19 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_down_wmma(
     const int w_kb_local  = tid & 1;
     const size_t w_row_blk0 = ((size_t) e * D_lat + row_base + w_row_local) * nb;
 
-    const int x_tid = tid - 128;
+    const int x_tid  = tid - 128;
     const int x_row0 = x_tid >> 3;
     const int x_col  = (x_tid & 7) * 8;
 
-    for (int p0 = start; p0 < end; p0 += 64) {
-        const int nt = min(64, end - p0);
+    for (int p0 = p_init; p0 < end; p0 += m_stride) {
+        const int nt = min(128, end - p0);
         const int m_warp_base = wm * 32;
         const bool has_m0 = (nt > m_warp_base);
         const bool has_m1 = (nt > m_warp_base + 16);
 
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c0, c1;
-        if (has_m0) wmma::fill_fragment(c0, 0.0f);
-        if (has_m1) wmma::fill_fragment(c1, 0.0f);
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+        if (has_m0) { wmma::fill_fragment(c00, 0.0f); wmma::fill_fragment(c01, 0.0f); }
+        if (has_m1) { wmma::fill_fragment(c10, 0.0f); wmma::fill_fragment(c11, 0.0f); }
 
         for (int kb = 0; kb < nb; kb += 2) {
             if (tid < 128) {
@@ -863,7 +869,7 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_down_wmma(
             } else {
                 const int k0 = (kb << 5) + x_col;
                 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
+                for (int r = 0; r < 8; ++r) {
                     const int m = x_row0 + r * 16;
                     if (m < nt) {
                         const uint4 v = __ldg((const uint4 *)(h_sorted + (size_t)(p0 + m) * F_exp + k0));
@@ -879,51 +885,48 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_down_wmma(
                 #pragma unroll
                 for (int ks = 0; ks < 64; ks += 16) {
                     wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a0, a1;
-                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b_frag;
-                    wmma::load_matrix_sync(b_frag, &smem.ab.w[wn * 16][ks], K_PAD);
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b0, b1;
+                    wmma::load_matrix_sync(b0, &smem.ab.w[wn * 32 +  0][ks], K_PAD);
+                    wmma::load_matrix_sync(b1, &smem.ab.w[wn * 32 + 16][ks], K_PAD);
                     wmma::load_matrix_sync(a0, &smem.ab.x[m_warp_base][ks], K_PAD);
-                    wmma::mma_sync(c0, a0, b_frag, c0);
+                    wmma::mma_sync(c00, a0, b0, c00);
+                    wmma::mma_sync(c01, a0, b1, c01);
                     if (has_m1) {
                         wmma::load_matrix_sync(a1, &smem.ab.x[m_warp_base + 16][ks], K_PAD);
-                        wmma::mma_sync(c1, a1, b_frag, c1);
+                        wmma::mma_sync(c10, a1, b0, c10);
+                        wmma::mma_sync(c11, a1, b1, c11);
                     }
                 }
             }
             __syncthreads();
         }
 
-        if (has_m0) {
-            wmma::store_matrix_sync(&smem.c[warp][0][0], c0, 16, wmma::mem_row_major);
+        auto store_tile = [&](wmma::fragment<wmma::accumulator, 16, 16, 16, float> & c, int m_off, int n_off) {
+            wmma::store_matrix_sync(&smem.c[warp][0][0], c, 16, wmma::mem_row_major);
             __syncwarp();
-            const int n0 = row_base + wn * 16;
-            const int m_lim = min(16, nt - m_warp_base);
+            const int n0 = row_base + n_off;
+            const int m_lim = min(16, nt - m_off);
             for (int idx = lane; idx < m_lim * 16; idx += 32) {
                 const int m = idx >> 4;
                 const int n = idx & 15;
-                const int p = p0 + m_warp_base + m;
+                const int p = p0 + m_off + m;
                 const int tok = sorted_tok[p];
                 const int slot = sorted_slot[p];
                 const float w = sorted_w[p];
                 partials_batch[((size_t) tok * top_k + slot) * D_lat + n0 + n] = smem.c[warp][m][n] * w;
             }
+            __syncwarp();
+        };
+
+        if (has_m0) {
+            store_tile(c00, m_warp_base, wn * 32);
+            store_tile(c01, m_warp_base, wn * 32 + 16);
         }
         if (has_m1) {
-            __syncwarp();
-            wmma::store_matrix_sync(&smem.c[warp][0][0], c1, 16, wmma::mem_row_major);
-            __syncwarp();
-            const int n0 = row_base + wn * 16;
-            const int m_lim = min(16, nt - (m_warp_base + 16));
-            for (int idx = lane; idx < m_lim * 16; idx += 32) {
-                const int m = idx >> 4;
-                const int n = idx & 15;
-                const int p = p0 + m_warp_base + 16 + m;
-                const int tok = sorted_tok[p];
-                const int slot = sorted_slot[p];
-                const float w = sorted_w[p];
-                partials_batch[((size_t) tok * top_k + slot) * D_lat + n0 + n] = smem.c[warp][m][n] * w;
-            }
+            store_tile(c10, m_warp_base + 16, wn * 32);
+            store_tile(c11, m_warp_base + 16, wn * 32 + 16);
         }
-        if (p0 + 64 < end) __syncthreads();
+        if (p0 + m_stride < end) __syncthreads();
     }
 }
 
@@ -3083,9 +3086,10 @@ void launch_mxfp4_grouped_moe_prefill_wmma(
         const float * sorted_w,
         half * h_sorted_f16, float * partials_batch, float * out_batch,
         int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream) {
-    k_mxfp4_grouped_up_wmma<<<dim3(F_exp / 64, n_expert), 256, 0, stream>>>(
+    const int m_splits = (B >= 1024) ? 4 : ((B >= 512) ? 2 : 1);
+    k_mxfp4_grouped_up_wmma<<<dim3(F_exp / 64, n_expert, m_splits), 256, 0, stream>>>(
         up_qs, up_e, latent_batch, exp_offsets, sorted_tok, h_sorted_f16, D_lat, F_exp, relu_clamp);
-    k_mxfp4_grouped_down_wmma<<<dim3(D_lat / 64, n_expert), 256, 0, stream>>>(
+    k_mxfp4_grouped_down_wmma<<<dim3(D_lat / 64, n_expert, m_splits), 256, 0, stream>>>(
         dn_qs, dn_e, h_sorted_f16, exp_offsets, sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
     k_mxfp4_reduce_batch_det<<<dim3((D_lat + 255) / 256, B), 256, 0, stream>>>(
         partials_batch, out_batch, B, top_k, D_lat);
