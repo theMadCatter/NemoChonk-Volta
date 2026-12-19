@@ -28,6 +28,42 @@ namespace fn::nemochonk {
 
 namespace {
 
+// ---- Allocation-failure tracking -------------------------------------------------------------------
+// CardContext::alloc() used to return nullptr silently on cudaMalloc failure, so an oversized max_ctx
+// loaded "successfully", ran kernels on null buffers and produced <unk> garbage. Record failures here
+// and make load()/load_mtp() fail with a clear message instead.
+struct AllocFailState {
+    int    count = 0;
+    int    dev = -1;
+    size_t bytes = 0;
+    size_t free_b = 0;
+    size_t total_b = 0;
+};
+AllocFailState g_alloc_fail;
+
+void note_alloc_failure(size_t bytes) {
+    cudaError_t sticky = cudaGetLastError(); // clear the sticky error
+    (void) sticky;
+    if (g_alloc_fail.count++ == 0) {
+        cudaGetDevice(&g_alloc_fail.dev);
+        g_alloc_fail.bytes = bytes;
+        cudaMemGetInfo(&g_alloc_fail.free_b, &g_alloc_fail.total_b);
+    }
+}
+
+bool check_alloc_failures(const char * what, int max_ctx, std::string & err) {
+    if (g_alloc_fail.count == 0) return true;
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "%s failed: out of GPU memory for max_ctx=%d (first failed cudaMalloc: %zu bytes on CUDA device %d, "
+                  "%.2f GiB free of %.2f GiB; %d allocation(s) failed). Reduce max_ctx or offload the KV cache with --kv-gpu.",
+                  what, max_ctx, g_alloc_fail.bytes, g_alloc_fail.dev,
+                  g_alloc_fail.free_b / 1073741824.0, g_alloc_fail.total_b / 1073741824.0, g_alloc_fail.count);
+    err = buf;
+    std::fprintf(stderr, "[nemochonk] %s\n", err.c_str());
+    return false;
+}
+
 #define ENGINE_CUDA_CHECK(call)                                                               \
     do {                                                                                      \
         cudaError_t _e = (call);                                                              \
@@ -270,7 +306,12 @@ struct CardContext {
     template <typename T>
     T * alloc(size_t count) {
         T * p = nullptr;
-        if (cudaMalloc(&p, count * sizeof(T)) != cudaSuccess) return nullptr;
+        if (count == 0) count = 1;
+        cudaError_t e = cudaMalloc(&p, count * sizeof(T));
+        if (e != cudaSuccess || p == nullptr) {
+            note_alloc_failure(count * sizeof(T));
+            return nullptr;
+        }
         allocs.push_back(p);
         return p;
     }
@@ -400,10 +441,11 @@ struct KvCardContext {
     T * alloc(size_t count) {
         void * p = nullptr;
         cudaError_t e = cudaMalloc(&p, count * sizeof(T));
-        if (e != cudaSuccess) {
+        if (e != cudaSuccess || p == nullptr) {
             std::fprintf(stderr, "[kv_gpu %d] cudaMalloc(%zu B) failed: %s\n",
                          dev_id, count * sizeof(T), cudaGetErrorString(e));
-            std::abort();
+            note_alloc_failure(count * sizeof(T));
+            return nullptr;
         }
         allocs.push_back(p);
         return (T *) p;
@@ -1645,6 +1687,8 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
     if (m.cfg.is_mtp) { err = "NemochonkEngine::load expects trunk GGUF, got MTP GGUF"; return false; }
     impl_->cfg = m.cfg;
     impl_->max_ctx = max_ctx;
+    g_alloc_fail = AllocFailState{};
+    if (max_ctx <= 0) { err = "max_ctx must be > 0 (got " + std::to_string(max_ctx) + ")"; return false; }
 
     std::unordered_map<std::string, const NemochonkTensorEntry *> tmap;
     for (const auto & t : m.tensors) tmap[t.name] = &t;
@@ -2052,6 +2096,7 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
     }
 
     ::munmap(mapped, file_size);
+    if (!check_alloc_failures("engine load", max_ctx, err)) return false;
     if (impl_->use_kv_gpu) impl_->gpu0_boost.init(kv_gpu);
     reset();
     return true;
@@ -2467,6 +2512,7 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
         err = "GGUF is not an MTP file: " + mtp_gguf_path;
         return false;
     }
+    g_alloc_fail = AllocFailState{};
 
     int fd = ::open(mtp_gguf_path.c_str(), O_RDONLY);
     if (fd < 0) { err = "Failed to open MTP GGUF: " + mtp_gguf_path; return false; }
@@ -2646,6 +2692,7 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
     }
 
     ::munmap(mapped, file_size);
+    if (!check_alloc_failures("MTP load", impl_->max_ctx, err)) return false;
     return true;
 }
 
