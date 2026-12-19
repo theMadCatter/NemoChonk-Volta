@@ -687,12 +687,46 @@ __device__ __forceinline__ void dequant_mxfp4_block_to_smem_f16(
     dq(u.w, 12);
 }
 
+struct MoeXScratch {
+    half * x_sorted_f16 = nullptr;
+    size_t cap_elems = 0;
+};
+static MoeXScratch g_moe_x_sc[8];
+
+static half * get_moe_x_sorted_f16(size_t need_elems) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    MoeXScratch & sc = g_moe_x_sc[dev & 7];
+    if (sc.cap_elems < need_elems) {
+        if (sc.x_sorted_f16) cudaFree(sc.x_sorted_f16);
+        cudaMalloc(&sc.x_sorted_f16, need_elems * sizeof(half));
+        sc.cap_elems = need_elems;
+    }
+    return sc.x_sorted_f16;
+}
+
+__global__ void k_moe_gather_x_f16(
+        const float * __restrict__ latent_batch,
+        const int32_t * __restrict__ sorted_tok,
+        half * __restrict__ x_sorted_f16,
+        int total_p, int D_lat) {
+    const int p = blockIdx.x;
+    if (p >= total_p) return;
+    const int tok = __ldg(sorted_tok + p);
+    const float * src = latent_batch + (size_t) tok * D_lat;
+    half * dst = x_sorted_f16 + (size_t) p * D_lat;
+    for (int d = threadIdx.x * 4; d < D_lat; d += blockDim.x * 4) {
+        float4 v = __ldg((const float4 *)(src + d));
+        *reinterpret_cast<half2 *>(dst + d + 0) = __floats2half2_rn(v.x, v.y);
+        *reinterpret_cast<half2 *>(dst + d + 2) = __floats2half2_rn(v.z, v.w);
+    }
+}
+
 __global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_up_wmma(
         const uint4 * __restrict__ qs_up,
         const uint8_t * __restrict__ e_up,
-        const float * __restrict__ latent_batch,
+        const half * __restrict__ x_sorted_f16,
         const int32_t * __restrict__ exp_offsets,
-        const int32_t * __restrict__ sorted_tok,
         half * __restrict__ h_sorted,
         int D_lat, int F_exp, float relu_clamp) {
     const int e = blockIdx.y;
@@ -749,14 +783,8 @@ __global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_up_wmma(
                 for (int r = 0; r < 8; ++r) {
                     const int m = x_row0 + r * 16;
                     if (m < nt) {
-                        const int tok = sorted_tok[p0 + m];
-                        const float * xp = latent_batch + (size_t) tok * D_lat + k0;
-                        float4 v0 = __ldg((const float4 *) xp);
-                        float4 v1 = __ldg((const float4 *)(xp + 4));
-                        *reinterpret_cast<half2 *>(&smem.ab.x[m][x_col + 0]) = __floats2half2_rn(v0.x, v0.y);
-                        *reinterpret_cast<half2 *>(&smem.ab.x[m][x_col + 2]) = __floats2half2_rn(v0.z, v0.w);
-                        *reinterpret_cast<half2 *>(&smem.ab.x[m][x_col + 4]) = __floats2half2_rn(v1.x, v1.y);
-                        *reinterpret_cast<half2 *>(&smem.ab.x[m][x_col + 6]) = __floats2half2_rn(v1.z, v1.w);
+                        const uint4 v = __ldg((const uint4 *)(x_sorted_f16 + (size_t)(p0 + m) * D_lat + k0));
+                        *reinterpret_cast<uint4 *>(&smem.ab.x[m][x_col]) = v;
                     } else {
                         *reinterpret_cast<uint4 *>(&smem.ab.x[m][x_col]) = make_uint4(0u, 0u, 0u, 0u);
                     }
@@ -949,26 +977,36 @@ __global__ void k_gdp_conv4_silu_batch(
         float * __restrict__ conv_state,       // [8448, 3]
         const float * __restrict__ conv_w,     // [8448, 4]
         float * __restrict__ mixed_batch,      // [B, 8448]
-        int B, int channels) {
+        int B, int channels, int t_tile) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
-    float s0 = conv_state[c * 3 + 0];
-    float s1 = conv_state[c * 3 + 1];
-    float s2 = conv_state[c * 3 + 2];
-    const float w0 = conv_w[c * 4 + 0];
-    const float w1 = conv_w[c * 4 + 1];
-    const float w2 = conv_w[c * 4 + 2];
-    const float w3 = conv_w[c * 4 + 3];
+    const int t0 = blockIdx.y * t_tile;
+    if (t0 >= B) return;
+    const int t1 = min(B, t0 + t_tile);
 
-    for (int t = 0; t < B; ++t) {
-        float x = proj_batch[(size_t) t * 9264 + c];
+    auto get_prev = [&](int idx) -> float {
+        if (idx >= 0) return __ldg(proj_batch + (size_t) idx * 9264 + c);
+        return __ldg(conv_state + c * 3 + (3 + idx));
+    };
+    float s0 = get_prev(t0 - 3);
+    float s1 = get_prev(t0 - 2);
+    float s2 = get_prev(t0 - 1);
+    const float w0 = __ldg(conv_w + c * 4 + 0);
+    const float w1 = __ldg(conv_w + c * 4 + 1);
+    const float w2 = __ldg(conv_w + c * 4 + 2);
+    const float w3 = __ldg(conv_w + c * 4 + 3);
+
+    for (int t = t0; t < t1; ++t) {
+        float x = __ldg(proj_batch + (size_t) t * 9264 + c);
         float acc = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
         mixed_batch[(size_t) t * channels + c] = silu_f32(acc);
         s0 = s1; s1 = s2; s2 = x;
     }
-    conv_state[c * 3 + 0] = s0;
-    conv_state[c * 3 + 1] = s1;
-    conv_state[c * 3 + 2] = s2;
+    if (t1 == B) {
+        conv_state[c * 3 + 0] = s0;
+        conv_state[c * 3 + 1] = s1;
+        conv_state[c * 3 + 2] = s2;
+    }
 }
 
 // In-register 3-step Householder GDP recurrence across B tokens:
@@ -3087,8 +3125,11 @@ void launch_mxfp4_grouped_moe_prefill_wmma(
         half * h_sorted_f16, float * partials_batch, float * out_batch,
         int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream) {
     const int m_splits = (B >= 1024) ? 4 : ((B >= 512) ? 2 : 1);
+    const int total_p = B * top_k;
+    half * x_sorted_f16 = get_moe_x_sorted_f16((size_t) total_p * D_lat);
+    k_moe_gather_x_f16<<<total_p, 256, 0, stream>>>(latent_batch, sorted_tok, x_sorted_f16, total_p, D_lat);
     k_mxfp4_grouped_up_wmma<<<dim3(F_exp / 64, n_expert, m_splits), 256, 0, stream>>>(
-        up_qs, up_e, latent_batch, exp_offsets, sorted_tok, h_sorted_f16, D_lat, F_exp, relu_clamp);
+        up_qs, up_e, x_sorted_f16, exp_offsets, h_sorted_f16, D_lat, F_exp, relu_clamp);
     k_mxfp4_grouped_down_wmma<<<dim3(D_lat / 64, n_expert, m_splits), 256, 0, stream>>>(
         dn_qs, dn_e, h_sorted_f16, exp_offsets, sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
     k_mxfp4_reduce_batch_det<<<dim3((D_lat + 255) / 256, B), 256, 0, stream>>>(
@@ -3100,7 +3141,9 @@ void launch_gdp_prefill_f32(
         const float * dt_bias, const float * ssm_a, const float * ssm_norm,
         float * ssm_state, float * out_batch, int B, int n_heads, float rms_eps, cudaStream_t stream) {
     const int channels = n_heads * (128 + 3 * (128 + 64));
-    k_gdp_conv4_silu_batch<<<(channels + 255) / 256, 256, 0, stream>>>(proj_batch, conv_state, conv_w, mixed_batch, B, channels);
+    const int conv_t_tile = (B >= 128) ? 64 : B;
+    const int conv_t_blocks = (B + conv_t_tile - 1) / conv_t_tile;
+    k_gdp_conv4_silu_batch<<<dim3((channels + 255) / 256, conv_t_blocks), 256, 0, stream>>>(proj_batch, conv_state, conv_w, mixed_batch, B, channels, conv_t_tile);
     static const bool use_gdp_wy = !(std::getenv("NEMOCHONK_GDP_WY") && std::getenv("NEMOCHONK_GDP_WY")[0] == '0');
     if (use_gdp_wy && B >= 64) {
         const int n_chunks = (B + 15) / 16;
