@@ -2339,12 +2339,21 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                     // 2. Batched latent_down + Deterministic Expert-grouped MXFP4 routed experts -> d_pf_ar_buf[0 .. B*768)
                     impl_->gemm_q8_tc(cc, lw.moe_lat_down, cc.d_pf_shortcut, cc.d_pf_moe_lat, B, D_lat, D);
                     static const bool use_wmma_moe = !(std::getenv("NEMOCHONK_MOE_WMMA") && std::strcmp(std::getenv("NEMOCHONK_MOE_WMMA"), "0") == 0);
+                    static const bool use_mma_moe  = !(std::getenv("NEMOCHONK_MOE_MMA")  && std::strcmp(std::getenv("NEMOCHONK_MOE_MMA"),  "0") == 0);
                     if (use_wmma_moe && B >= 32) {
-                        launch_mxfp4_grouped_moe_prefill_wmma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
-                                                              cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
-                                                              cc.d_pf_sort_w, cc.d_pf_moe_h_f16,
-                                                              cc.d_pf_moe_partials, cc.d_pf_ar_buf,
-                                                              B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                        if (use_mma_moe) {
+                            launch_mxfp4_grouped_moe_prefill_mma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                                 cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                                 cc.d_pf_sort_w, cc.d_pf_moe_h_f16,
+                                                                 cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                                 B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                        } else {
+                            launch_mxfp4_grouped_moe_prefill_wmma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                                  cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                                  cc.d_pf_sort_w, cc.d_pf_moe_h_f16,
+                                                                  cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                                  B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                        }
                     } else {
                         launch_mxfp4_grouped_moe_prefill(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
                                                          cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,

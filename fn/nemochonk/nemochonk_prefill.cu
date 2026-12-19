@@ -958,6 +958,281 @@ __global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_down_wmma(
     }
 }
 
+
+// ---------------- 4b. Native Volta PTX mma.sync.m8n8k4 MoE Prefill (M16/M32/M64 x N128) ----------------
+// Original implementation for NemoChonk-Volta; variable-M tile bucketing and GPU-side tile planning
+// inspired by Volta MoE prefill ideas in Strata / IKISUGI. Keeps deterministic reduce.
+
+struct MoeTileDesc {
+    uint16_t expert;
+    uint16_t nt;
+    int32_t  p0;
+};
+
+struct MoeTilePlanScratch {
+    MoeTileDesc * tiles_m16 = nullptr;
+    MoeTileDesc * tiles_m32 = nullptr;
+    MoeTileDesc * tiles_m64 = nullptr;
+    int32_t     * counts    = nullptr;
+    int           cap_tiles = 0;
+};
+static MoeTilePlanScratch g_moe_plan_sc[8];
+
+static MoeTilePlanScratch & get_moe_plan_scratch(int need_tiles) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    MoeTilePlanScratch & sc = g_moe_plan_sc[dev & 7];
+    if (sc.cap_tiles < need_tiles) {
+        if (sc.tiles_m16) cudaFree(sc.tiles_m16);
+        if (sc.tiles_m32) cudaFree(sc.tiles_m32);
+        if (sc.tiles_m64) cudaFree(sc.tiles_m64);
+        if (sc.counts)    cudaFree(sc.counts);
+        cudaMalloc(&sc.tiles_m16, (size_t) need_tiles * sizeof(MoeTileDesc));
+        cudaMalloc(&sc.tiles_m32, (size_t) need_tiles * sizeof(MoeTileDesc));
+        cudaMalloc(&sc.tiles_m64, (size_t) need_tiles * sizeof(MoeTileDesc));
+        cudaMalloc(&sc.counts,    3 * sizeof(int32_t));
+        sc.cap_tiles = need_tiles;
+    }
+    return sc;
+}
+
+__device__ __forceinline__ void dequant_mxfp4_vec128_to_smem(uint4 u, uint8_t e_byte, half * __restrict__ dst32) {
+    const half2 sc2 = __half2half2(__float2half(e8m0_to_fp32_half(e_byte)));
+    auto pack4 = [&](uint32_t a, uint32_t b, int shift_hi) -> uint4 {
+        half2 h0 = decode_e2m1_pair_h2(a >> shift_hi, a >> (8 + shift_hi), sc2);
+        half2 h1 = decode_e2m1_pair_h2(a >> (16 + shift_hi), a >> (24 + shift_hi), sc2);
+        half2 h2 = decode_e2m1_pair_h2(b >> shift_hi, b >> (8 + shift_hi), sc2);
+        half2 h3 = decode_e2m1_pair_h2(b >> (16 + shift_hi), b >> (24 + shift_hi), sc2);
+        uint4 out;
+        out.x = *reinterpret_cast<uint32_t *>(&h0);
+        out.y = *reinterpret_cast<uint32_t *>(&h1);
+        out.z = *reinterpret_cast<uint32_t *>(&h2);
+        out.w = *reinterpret_cast<uint32_t *>(&h3);
+        return out;
+    };
+    *reinterpret_cast<uint4 *>(dst32 +  0) = pack4(u.x, u.y, 0);
+    *reinterpret_cast<uint4 *>(dst32 +  8) = pack4(u.z, u.w, 0);
+    *reinterpret_cast<uint4 *>(dst32 + 16) = pack4(u.x, u.y, 4);
+    *reinterpret_cast<uint4 *>(dst32 + 24) = pack4(u.z, u.w, 4);
+}
+
+__device__ __forceinline__ void mma_sync_m8n8k4_rc(float d[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7])
+        : "r"(a0),"r"(a1),"r"(b0),"r"(b1));
+}
+
+__global__ void k_moe_plan_tiles(
+        const int32_t * __restrict__ exp_offsets,
+        MoeTileDesc * __restrict__ tiles_m16,
+        MoeTileDesc * __restrict__ tiles_m32,
+        MoeTileDesc * __restrict__ tiles_m64,
+        int32_t * __restrict__ counts,
+        int n_expert) {
+    __shared__ int32_t s_cnt[3];
+    if (threadIdx.x < 3) s_cnt[threadIdx.x] = 0;
+    __syncthreads();
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+        int p = exp_offsets[e];
+        const int end = exp_offsets[e + 1];
+        while (p < end) {
+            const int rem = end - p;
+            if (rem > 32) {
+                const int nt = min(64, rem);
+                const int idx = atomicAdd(&s_cnt[2], 1);
+                tiles_m64[idx] = {(uint16_t) e, (uint16_t) nt, p};
+                p += nt;
+            } else if (rem > 16) {
+                const int idx = atomicAdd(&s_cnt[1], 1);
+                tiles_m32[idx] = {(uint16_t) e, (uint16_t) rem, p};
+                p += rem;
+            } else {
+                const int idx = atomicAdd(&s_cnt[0], 1);
+                tiles_m16[idx] = {(uint16_t) e, (uint16_t) rem, p};
+                p += rem;
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 3) counts[threadIdx.x] = s_cnt[threadIdx.x];
+}
+
+template<int BM, bool IS_DOWN, int MIN_BLKS>
+__global__ void __launch_bounds__(256, MIN_BLKS) k_mxfp4_moe_mma_n128(
+        const uint4 * __restrict__ qs_w,
+        const uint8_t * __restrict__ e_w,
+        const half * __restrict__ x_in,
+        const MoeTileDesc * __restrict__ tiles,
+        const int32_t * __restrict__ tile_count_ptr,
+        half * __restrict__ h_out,
+        float relu_clamp,
+        const int32_t * __restrict__ sorted_tok,
+        const int32_t * __restrict__ sorted_slot,
+        const float * __restrict__ sorted_w,
+        float * __restrict__ partials_out,
+        int top_k,
+        int N_dim, int K_dim) {
+    const int tid_tile = blockIdx.y;
+    if (tid_tile >= *tile_count_ptr) return;
+
+    const MoeTileDesc td = tiles[tid_tile];
+    const int e = td.expert;
+    const int p0 = td.p0;
+    const int nt = td.nt;
+    const int row_base = blockIdx.x * 128;
+
+    constexpr int K_PAD = 72;
+    __shared__ half s_x[BM][K_PAD];
+    __shared__ half s_w[128][K_PAD];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb   = K_dim >> 5;
+
+    constexpr int WN_WARPS = (BM == 16) ? 8 : 4;
+    constexpr int M_TILES  = (BM == 64) ? 2 : 1;
+    constexpr int N_TILES  = (BM == 16) ? 1 : 2;
+
+    const int wm = warp / WN_WARPS;
+    const int wn = warp % WN_WARPS;
+    const int m_warp_base = wm * (M_TILES * 16);
+    const int n_warp_base = wn * (N_TILES * 16);
+
+    const int qp   = (lane >> 2) & 3;
+    const int qp_m = (qp & 1) * 8;
+    const int qp_n = (qp >> 1) * 8;
+    const int h4   = ((lane >> 4) & 1) * 4;
+    const int a_row_off = qp_m + h4 + (lane & 3);
+    const int b_row_off = qp_n + h4 + (lane & 3);
+
+    float acc[M_TILES][N_TILES][8];
+    #pragma unroll
+    for (int i = 0; i < M_TILES; ++i)
+        #pragma unroll
+        for (int j = 0; j < N_TILES; ++j)
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) acc[i][j][r] = 0.0f;
+
+    const int w_row = tid >> 1;
+    const int w_kb  = tid & 1;
+    const size_t w_blk_base = ((size_t) e * N_dim + row_base + w_row) * nb + w_kb;
+
+    const int x_row0 = tid >> 3;
+    const int x_col  = (tid & 7) * 8;
+
+    uint4   u_cur = __ldg(qs_w + w_blk_base);
+    uint8_t e_cur = __ldg(e_w  + w_blk_base);
+
+    for (int kb = 0; kb < nb; kb += 2) {
+        dequant_mxfp4_vec128_to_smem(u_cur, e_cur, &s_w[w_row][w_kb * 32]);
+
+        const int k0 = (kb << 5) + x_col;
+        if constexpr (BM == 16) {
+            if (tid < 128) {
+                uint4 xv = (x_row0 < nt) ? __ldg(reinterpret_cast<const uint4 *>(x_in + (size_t)(p0 + x_row0) * K_dim + k0)) : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4 *>(&s_x[x_row0][x_col]) = xv;
+            }
+        } else if constexpr (BM == 32) {
+            uint4 xv = (x_row0 < nt) ? __ldg(reinterpret_cast<const uint4 *>(x_in + (size_t)(p0 + x_row0) * K_dim + k0)) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4 *>(&s_x[x_row0][x_col]) = xv;
+        } else {
+            uint4 xv0 = (x_row0 < nt) ? __ldg(reinterpret_cast<const uint4 *>(x_in + (size_t)(p0 + x_row0) * K_dim + k0)) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 xv1 = (x_row0 + 32 < nt) ? __ldg(reinterpret_cast<const uint4 *>(x_in + (size_t)(p0 + x_row0 + 32) * K_dim + k0)) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4 *>(&s_x[x_row0][x_col]) = xv0;
+            *reinterpret_cast<uint4 *>(&s_x[x_row0 + 32][x_col]) = xv1;
+        }
+        __syncthreads();
+
+        if (kb + 2 < nb) {
+            u_cur = __ldg(qs_w + w_blk_base + kb + 2);
+            e_cur = __ldg(e_w  + w_blk_base + kb + 2);
+        }
+
+        #pragma unroll
+        for (int ks = 0; ks < 64; ks += 4) {
+            uint2 fa[M_TILES];
+            uint2 fb[N_TILES];
+            #pragma unroll
+            for (int i = 0; i < M_TILES; ++i)
+                fa[i] = *reinterpret_cast<const uint2 *>(&s_x[m_warp_base + i * 16 + a_row_off][ks]);
+            #pragma unroll
+            for (int j = 0; j < N_TILES; ++j)
+                fb[j] = *reinterpret_cast<const uint2 *>(&s_w[n_warp_base + j * 16 + b_row_off][ks]);
+            #pragma unroll
+            for (int i = 0; i < M_TILES; ++i)
+                #pragma unroll
+                for (int j = 0; j < N_TILES; ++j)
+                    mma_sync_m8n8k4_rc(acc[i][j], fa[i].x, fa[i].y, fb[j].x, fb[j].y);
+        }
+        __syncthreads();
+    }
+
+    const int r0_off = qp_m + h4 + (lane & 1);
+    const int r1_off = r0_off + 2;
+    const int c0_off = qp_n + (lane & 2);
+    const int c1_off = c0_off + 4;
+
+    #pragma unroll
+    for (int i = 0; i < M_TILES; ++i) {
+        const int m0 = m_warp_base + i * 16 + r0_off;
+        const int m1 = m_warp_base + i * 16 + r1_off;
+        if constexpr (!IS_DOWN) {
+            if (m0 < nt) {
+                half * dst0 = h_out + (size_t)(p0 + m0) * N_dim + row_base + n_warp_base;
+                #pragma unroll
+                for (int j = 0; j < N_TILES; ++j) {
+                    const int nj = j * 16;
+                    *reinterpret_cast<half2 *>(dst0 + nj + c0_off) = __floats2half2_rn(
+                        soft_relu_sqr(acc[i][j][0], relu_clamp), soft_relu_sqr(acc[i][j][1], relu_clamp));
+                    *reinterpret_cast<half2 *>(dst0 + nj + c1_off) = __floats2half2_rn(
+                        soft_relu_sqr(acc[i][j][4], relu_clamp), soft_relu_sqr(acc[i][j][5], relu_clamp));
+                }
+            }
+            if (m1 < nt) {
+                half * dst1 = h_out + (size_t)(p0 + m1) * N_dim + row_base + n_warp_base;
+                #pragma unroll
+                for (int j = 0; j < N_TILES; ++j) {
+                    const int nj = j * 16;
+                    *reinterpret_cast<half2 *>(dst1 + nj + c0_off) = __floats2half2_rn(
+                        soft_relu_sqr(acc[i][j][2], relu_clamp), soft_relu_sqr(acc[i][j][3], relu_clamp));
+                    *reinterpret_cast<half2 *>(dst1 + nj + c1_off) = __floats2half2_rn(
+                        soft_relu_sqr(acc[i][j][6], relu_clamp), soft_relu_sqr(acc[i][j][7], relu_clamp));
+                }
+            }
+        } else {
+            if (m0 < nt) {
+                const int p = p0 + m0;
+                const int tok = __ldg(sorted_tok + p);
+                const int slot = __ldg(sorted_slot + p);
+                const float w = __ldg(sorted_w + p);
+                float * dst0 = partials_out + ((size_t) tok * top_k + slot) * N_dim + row_base + n_warp_base;
+                #pragma unroll
+                for (int j = 0; j < N_TILES; ++j) {
+                    const int nj = j * 16;
+                    *reinterpret_cast<float2 *>(dst0 + nj + c0_off) = make_float2(acc[i][j][0] * w, acc[i][j][1] * w);
+                    *reinterpret_cast<float2 *>(dst0 + nj + c1_off) = make_float2(acc[i][j][4] * w, acc[i][j][5] * w);
+                }
+            }
+            if (m1 < nt) {
+                const int p = p0 + m1;
+                const int tok = __ldg(sorted_tok + p);
+                const int slot = __ldg(sorted_slot + p);
+                const float w = __ldg(sorted_w + p);
+                float * dst1 = partials_out + ((size_t) tok * top_k + slot) * N_dim + row_base + n_warp_base;
+                #pragma unroll
+                for (int j = 0; j < N_TILES; ++j) {
+                    const int nj = j * 16;
+                    *reinterpret_cast<float2 *>(dst1 + nj + c0_off) = make_float2(acc[i][j][2] * w, acc[i][j][3] * w);
+                    *reinterpret_cast<float2 *>(dst1 + nj + c1_off) = make_float2(acc[i][j][6] * w, acc[i][j][7] * w);
+                }
+            }
+        }
+    }
+}
+
 __global__ void k_mxfp4_reduce_batch_det(
         const float * __restrict__ partials_batch,
         float * __restrict__ out_batch,
@@ -3320,6 +3595,50 @@ void launch_mxfp4_grouped_moe_prefill_wmma(
         up_qs, up_e, x_sorted_f16, exp_offsets, h_sorted_f16, D_lat, F_exp, relu_clamp);
     k_mxfp4_grouped_down_wmma<<<dim3(D_lat / 64, n_expert, m_splits), 256, 0, stream>>>(
         dn_qs, dn_e, h_sorted_f16, exp_offsets, sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
+    k_mxfp4_reduce_batch_det<<<dim3((D_lat + 255) / 256, B), 256, 0, stream>>>(
+        partials_batch, out_batch, B, top_k, D_lat);
+}
+
+void launch_mxfp4_grouped_moe_prefill_mma(
+        const uint4 * up_qs, const uint8_t * up_e,
+        const uint4 * dn_qs, const uint8_t * dn_e,
+        const float * latent_batch,
+        const int32_t * exp_offsets, const int32_t * sorted_tok, const int32_t * sorted_slot,
+        const float * sorted_w,
+        half * h_sorted_f16, float * partials_batch, float * out_batch,
+        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream) {
+    const int total_p = B * top_k;
+    const int max_m16 = n_expert;
+    const int max_m32 = n_expert;
+    const int max_m64 = (total_p / 33) + 1;
+    const int need_tiles = std::max(n_expert, max_m64) + 16;
+    MoeTilePlanScratch & plan = get_moe_plan_scratch(need_tiles);
+    half * x_sorted_f16 = get_moe_x_sorted_f16((size_t) total_p * D_lat);
+
+    k_moe_plan_tiles<<<1, 256, 0, stream>>>(
+        exp_offsets, plan.tiles_m16, plan.tiles_m32, plan.tiles_m64, plan.counts, n_expert);
+    k_moe_gather_x_f16<<<total_p, 256, 0, stream>>>(latent_batch, sorted_tok, x_sorted_f16, total_p, D_lat);
+
+    k_mxfp4_moe_mma_n128<16, false, 3><<<dim3(F_exp / 128, max_m16), 256, 0, stream>>>(
+        up_qs, up_e, x_sorted_f16, plan.tiles_m16, plan.counts + 0, h_sorted_f16, relu_clamp,
+        nullptr, nullptr, nullptr, nullptr, top_k, F_exp, D_lat);
+    k_mxfp4_moe_mma_n128<32, false, 3><<<dim3(F_exp / 128, max_m32), 256, 0, stream>>>(
+        up_qs, up_e, x_sorted_f16, plan.tiles_m32, plan.counts + 1, h_sorted_f16, relu_clamp,
+        nullptr, nullptr, nullptr, nullptr, top_k, F_exp, D_lat);
+    k_mxfp4_moe_mma_n128<64, false, 2><<<dim3(F_exp / 128, max_m64), 256, 0, stream>>>(
+        up_qs, up_e, x_sorted_f16, plan.tiles_m64, plan.counts + 2, h_sorted_f16, relu_clamp,
+        nullptr, nullptr, nullptr, nullptr, top_k, F_exp, D_lat);
+
+    k_mxfp4_moe_mma_n128<16, true, 3><<<dim3(D_lat / 128, max_m16), 256, 0, stream>>>(
+        dn_qs, dn_e, h_sorted_f16, plan.tiles_m16, plan.counts + 0, nullptr, 0.0f,
+        sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
+    k_mxfp4_moe_mma_n128<32, true, 3><<<dim3(D_lat / 128, max_m32), 256, 0, stream>>>(
+        dn_qs, dn_e, h_sorted_f16, plan.tiles_m32, plan.counts + 1, nullptr, 0.0f,
+        sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
+    k_mxfp4_moe_mma_n128<64, true, 2><<<dim3(D_lat / 128, max_m64), 256, 0, stream>>>(
+        dn_qs, dn_e, h_sorted_f16, plan.tiles_m64, plan.counts + 2, nullptr, 0.0f,
+        sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
+
     k_mxfp4_reduce_batch_det<<<dim3((D_lat + 255) / 256, B), 256, 0, stream>>>(
         partials_batch, out_batch, B, top_k, D_lat);
 }
