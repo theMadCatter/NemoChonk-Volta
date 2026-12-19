@@ -212,7 +212,8 @@ struct CardContext {
     float * d_pf_moe_w = nullptr;         // [256 * 10]
     float * d_pf_moe_lat = nullptr;       // [256 * 768]
     BlockQ8_1 * d_pf_moe_qx = nullptr;    // [256 * 24]
-    BlockQ8_1 * d_pf_moe_qh = nullptr;    // [256 * 10 * 64]
+    BlockQ8_1 * d_pf_moe_qh = nullptr;
+    half      * d_pf_moe_h_f16 = nullptr;    // [256 * 10 * 64]
     int32_t * d_pf_exp_off = nullptr;     // [513]
     int32_t * d_pf_sort_tok = nullptr;    // [256 * 10]
     int32_t * d_pf_sort_slot = nullptr;   // [256 * 10]
@@ -1835,6 +1836,7 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         cc.d_pf_moe_lat    = cc.alloc<float>((size_t) CardContext::PF_MAX_B * c.moe_latent_size);
         cc.d_pf_moe_qx     = cc.alloc<BlockQ8_1>((size_t) CardContext::PF_MAX_B * (c.moe_latent_size / 32));
         cc.d_pf_moe_qh     = cc.alloc<BlockQ8_1>((size_t) CardContext::PF_MAX_B * c.n_expert_used * (2048 / 32));
+        cc.d_pf_moe_h_f16  = cc.alloc<half>((size_t) CardContext::PF_MAX_B * c.n_expert_used * 2048);
         cc.d_pf_exp_off    = cc.alloc<int32_t>(c.n_expert + 1);
         cc.d_pf_sort_tok     = cc.alloc<int32_t>((size_t) CardContext::PF_MAX_B * c.n_expert_used);
         cc.d_pf_sort_slot    = cc.alloc<int32_t>((size_t) CardContext::PF_MAX_B * c.n_expert_used);
@@ -2291,11 +2293,20 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
 
                     // 2. Batched latent_down + Deterministic Expert-grouped MXFP4 routed experts -> d_pf_ar_buf[0 .. B*768)
                     impl_->gemm_q8_tc(cc, lw.moe_lat_down, cc.d_pf_shortcut, cc.d_pf_moe_lat, B, D_lat, D);
-                    launch_mxfp4_grouped_moe_prefill(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
-                                                     cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
-                                                     cc.d_pf_sort_w, cc.d_pf_act_exps, cc.d_pf_moe_qx, cc.d_pf_moe_qh,
-                                                     cc.d_pf_moe_partials, cc.d_pf_ar_buf,
-                                                     B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                    static const bool use_wmma_moe = !(std::getenv("NEMOCHONK_MOE_WMMA") && std::strcmp(std::getenv("NEMOCHONK_MOE_WMMA"), "0") == 0);
+                    if (use_wmma_moe && B >= 32) {
+                        launch_mxfp4_grouped_moe_prefill_wmma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                              cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                              cc.d_pf_sort_w, cc.d_pf_moe_h_f16,
+                                                              cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                              B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                    } else {
+                        launch_mxfp4_grouped_moe_prefill(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                         cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                         cc.d_pf_sort_w, cc.d_pf_act_exps, cc.d_pf_moe_qx, cc.d_pf_moe_qh,
+                                                         cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                         B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                    }
 
                     // 3. Batched TC shared expert -> d_pf_ar_buf[B*768 .. B*(768+3072))
                     impl_->gemm_q8_tc(cc, lw.moe_sh_up, cc.d_pf_cur, cc.d_pf_sh_hid, B, 2048, D);

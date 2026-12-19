@@ -74,6 +74,15 @@ void launch_mxfp4_grouped_moe_prefill(
 
 // 5. Batched 3-step Householder GDP prefill:
 //    In-register 64x128 state across all B tokens (loads S once at t=0, stores once at t=B-1!)
+void launch_mxfp4_grouped_moe_prefill_wmma(
+        const uint4 * up_qs, const uint8_t * up_e,
+        const uint4 * dn_qs, const uint8_t * dn_e,
+        const float * latent_batch,
+        const int32_t * exp_offsets, const int32_t * sorted_tok, const int32_t * sorted_slot,
+        const float * sorted_w,
+        half * h_sorted_f16, float * partials_batch, float * out_batch,
+        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream);
+
 void launch_gdp_prefill_f32(
     const float * proj_batch,         // [B, 9264]: QKV(8448)+G(768)+alpha(12)+beta(36)
     float * conv_state,               // [8448, 3] (in-place updated to end of chunk)

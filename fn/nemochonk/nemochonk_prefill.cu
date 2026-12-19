@@ -1,3 +1,5 @@
+#include <mma.h>
+using namespace nvcuda;
 // Phase 3A: Batched Volta (sm_70) Tensor-Core Prefill Kernels for Mistral 5 Nano (nemochonk-volta).
 // Includes: streaming Q8_0->FP16 dequant, expert-grouped MXFP4 LatentMoE, in-register batched 3-step
 // Householder GDP, causal NoPE MQA prefill, and batched P2P allreduce.
@@ -6,7 +8,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <mma.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -649,6 +651,282 @@ __global__ void k_mxfp4_grouped_down_accum(
     }
 }
 
+
+// =============================================================================
+// Volta (sm_70) FP16 Tensor Core WMMA Grouped MXFP4 MoE Prefill (TM=64, N=64, K=64)
+// 8 warps (256 threads) arranged 2(M) x 4(N):
+//   - Warps 0..3: coalesced load & FP16 dequant of W (64 rows x 2 MXFP4 blocks = 128 blocks, 32B sectors)
+//   - Warps 4..7: coalesced load of X (64 tokens x 64 cols)
+//   - TM=64 fits almost every expert at B=512 in a single pass over weights!
+// =============================================================================
+__device__ __forceinline__ half2 decode_e2m1_pair_h2(uint32_t c0, uint32_t c1, half2 sc2) {
+    // IEEE-754 FP16 high bytes for {0,1,2,3,4,6,8,12} are {0x00,0x3C,0x40,0x42,0x44,0x46,0x48,0x4A}; low byte is always 0x00.
+    const uint32_t h0 = (__byte_perm(0x42403C00u, 0x4A484644u, c0 & 7u) & 0xFFu) | ((c0 & 8u) << 4);
+    const uint32_t h1 = (__byte_perm(0x42403C00u, 0x4A484644u, c1 & 7u) & 0xFFu) | ((c1 & 8u) << 4);
+    const uint32_t packed = (h0 << 8) | (h1 << 24);
+    return __hmul2(*reinterpret_cast<const half2 *>(&packed), sc2);
+}
+
+__device__ __forceinline__ void dequant_mxfp4_block_to_smem_f16(
+        const uint4 * __restrict__ qs_all,
+        const uint8_t * __restrict__ e_all,
+        size_t blk_idx,
+        half * __restrict__ dst32) {
+    const uint4 u = __ldg(qs_all + blk_idx);
+    const half2 sc2 = __half2half2(__float2half(e8m0_to_fp32_half(__ldg(e_all + blk_idx))));
+
+    auto dq = [&](uint32_t w, int off) {
+        *reinterpret_cast<half2 *>(dst32 + off +  0) = decode_e2m1_pair_h2(w      , w >>  8, sc2);
+        *reinterpret_cast<half2 *>(dst32 + off +  2) = decode_e2m1_pair_h2(w >> 16, w >> 24, sc2);
+        *reinterpret_cast<half2 *>(dst32 + off + 16) = decode_e2m1_pair_h2(w >>  4, w >> 12, sc2);
+        *reinterpret_cast<half2 *>(dst32 + off + 18) = decode_e2m1_pair_h2(w >> 20, w >> 28, sc2);
+    };
+    dq(u.x, 0);
+    dq(u.y, 4);
+    dq(u.z, 8);
+    dq(u.w, 12);
+}
+
+__global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_up_wmma(
+        const uint4 * __restrict__ qs_up,
+        const uint8_t * __restrict__ e_up,
+        const float * __restrict__ latent_batch,
+        const int32_t * __restrict__ exp_offsets,
+        const int32_t * __restrict__ sorted_tok,
+        half * __restrict__ h_sorted,
+        int D_lat, int F_exp, float relu_clamp) {
+    const int e = blockIdx.y;
+    const int start = exp_offsets[e];
+    const int end   = exp_offsets[e + 1];
+    if (start >= end) return;
+
+    constexpr int K_PAD = 72;
+    __shared__ union {
+        struct {
+            half x[64][K_PAD];
+            half w[64][K_PAD];
+        } ab;
+        float c[8][16][16];
+    } smem;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm   = warp >> 2;
+    const int wn   = warp & 3;
+    const int row_base = blockIdx.x * 64;
+    const int nb   = D_lat >> 5;
+
+    const int w_row_local = tid >> 1;
+    const int w_kb_local  = tid & 1;
+    const size_t w_row_blk0 = ((size_t) e * F_exp + row_base + w_row_local) * nb;
+
+    const int x_tid = tid - 128;
+    const int x_row0 = x_tid >> 3;
+    const int x_col  = (x_tid & 7) * 8;
+
+    for (int p0 = start; p0 < end; p0 += 64) {
+        const int nt = min(64, end - p0);
+        const int m_warp_base = wm * 32;
+        const bool has_m0 = (nt > m_warp_base);
+        const bool has_m1 = (nt > m_warp_base + 16);
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c0, c1;
+        if (has_m0) wmma::fill_fragment(c0, 0.0f);
+        if (has_m1) wmma::fill_fragment(c1, 0.0f);
+
+        for (int kb = 0; kb < nb; kb += 2) {
+            if (tid < 128) {
+                dequant_mxfp4_block_to_smem_f16(qs_up, e_up, w_row_blk0 + kb + w_kb_local,
+                                                &smem.ab.w[w_row_local][w_kb_local * 32]);
+            } else {
+                const int k0 = (kb << 5) + x_col;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int m = x_row0 + r * 16;
+                    if (m < nt) {
+                        const int tok = sorted_tok[p0 + m];
+                        const float * xp = latent_batch + (size_t) tok * D_lat + k0;
+                        float4 v0 = __ldg((const float4 *) xp);
+                        float4 v1 = __ldg((const float4 *)(xp + 4));
+                        *reinterpret_cast<half2 *>(&smem.ab.x[m][x_col + 0]) = __floats2half2_rn(v0.x, v0.y);
+                        *reinterpret_cast<half2 *>(&smem.ab.x[m][x_col + 2]) = __floats2half2_rn(v0.z, v0.w);
+                        *reinterpret_cast<half2 *>(&smem.ab.x[m][x_col + 4]) = __floats2half2_rn(v1.x, v1.y);
+                        *reinterpret_cast<half2 *>(&smem.ab.x[m][x_col + 6]) = __floats2half2_rn(v1.z, v1.w);
+                    } else {
+                        *reinterpret_cast<uint4 *>(&smem.ab.x[m][x_col]) = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (has_m0) {
+                #pragma unroll
+                for (int ks = 0; ks < 64; ks += 16) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a0, a1;
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b_frag;
+                    wmma::load_matrix_sync(b_frag, &smem.ab.w[wn * 16][ks], K_PAD);
+                    wmma::load_matrix_sync(a0, &smem.ab.x[m_warp_base][ks], K_PAD);
+                    wmma::mma_sync(c0, a0, b_frag, c0);
+                    if (has_m1) {
+                        wmma::load_matrix_sync(a1, &smem.ab.x[m_warp_base + 16][ks], K_PAD);
+                        wmma::mma_sync(c1, a1, b_frag, c1);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (has_m0) {
+            wmma::store_matrix_sync(&smem.c[warp][0][0], c0, 16, wmma::mem_row_major);
+            __syncwarp();
+            const int n0 = row_base + wn * 16;
+            const int m_lim = min(16, nt - m_warp_base);
+            for (int idx = lane; idx < m_lim * 16; idx += 32) {
+                const int m = idx >> 4;
+                const int n = idx & 15;
+                float v = soft_relu_sqr(smem.c[warp][m][n], relu_clamp);
+                h_sorted[(size_t)(p0 + m_warp_base + m) * F_exp + n0 + n] = __float2half(v);
+            }
+        }
+        if (has_m1) {
+            __syncwarp();
+            wmma::store_matrix_sync(&smem.c[warp][0][0], c1, 16, wmma::mem_row_major);
+            __syncwarp();
+            const int n0 = row_base + wn * 16;
+            const int m_lim = min(16, nt - (m_warp_base + 16));
+            for (int idx = lane; idx < m_lim * 16; idx += 32) {
+                const int m = idx >> 4;
+                const int n = idx & 15;
+                float v = soft_relu_sqr(smem.c[warp][m][n], relu_clamp);
+                h_sorted[(size_t)(p0 + m_warp_base + 16 + m) * F_exp + n0 + n] = __float2half(v);
+            }
+        }
+        if (p0 + 64 < end) __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_mxfp4_grouped_down_wmma(
+        const uint4 * __restrict__ qs_dn,
+        const uint8_t * __restrict__ e_dn,
+        const half * __restrict__ h_sorted,
+        const int32_t * __restrict__ exp_offsets,
+        const int32_t * __restrict__ sorted_tok,
+        const int32_t * __restrict__ sorted_slot,
+        const float * __restrict__ sorted_w,
+        float * __restrict__ partials_batch,
+        int top_k, int D_lat, int F_exp) {
+    const int e = blockIdx.y;
+    const int start = exp_offsets[e];
+    const int end   = exp_offsets[e + 1];
+    if (start >= end) return;
+
+    constexpr int K_PAD = 72;
+    __shared__ union {
+        struct {
+            half x[64][K_PAD];
+            half w[64][K_PAD];
+        } ab;
+        float c[8][16][16];
+    } smem;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm   = warp >> 2;
+    const int wn   = warp & 3;
+    const int row_base = blockIdx.x * 64;
+    const int nb   = F_exp >> 5;
+
+    const int w_row_local = tid >> 1;
+    const int w_kb_local  = tid & 1;
+    const size_t w_row_blk0 = ((size_t) e * D_lat + row_base + w_row_local) * nb;
+
+    const int x_tid = tid - 128;
+    const int x_row0 = x_tid >> 3;
+    const int x_col  = (x_tid & 7) * 8;
+
+    for (int p0 = start; p0 < end; p0 += 64) {
+        const int nt = min(64, end - p0);
+        const int m_warp_base = wm * 32;
+        const bool has_m0 = (nt > m_warp_base);
+        const bool has_m1 = (nt > m_warp_base + 16);
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c0, c1;
+        if (has_m0) wmma::fill_fragment(c0, 0.0f);
+        if (has_m1) wmma::fill_fragment(c1, 0.0f);
+
+        for (int kb = 0; kb < nb; kb += 2) {
+            if (tid < 128) {
+                dequant_mxfp4_block_to_smem_f16(qs_dn, e_dn, w_row_blk0 + kb + w_kb_local,
+                                                &smem.ab.w[w_row_local][w_kb_local * 32]);
+            } else {
+                const int k0 = (kb << 5) + x_col;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int m = x_row0 + r * 16;
+                    if (m < nt) {
+                        const uint4 v = __ldg((const uint4 *)(h_sorted + (size_t)(p0 + m) * F_exp + k0));
+                        *reinterpret_cast<uint4 *>(&smem.ab.x[m][x_col]) = v;
+                    } else {
+                        *reinterpret_cast<uint4 *>(&smem.ab.x[m][x_col]) = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (has_m0) {
+                #pragma unroll
+                for (int ks = 0; ks < 64; ks += 16) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a0, a1;
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b_frag;
+                    wmma::load_matrix_sync(b_frag, &smem.ab.w[wn * 16][ks], K_PAD);
+                    wmma::load_matrix_sync(a0, &smem.ab.x[m_warp_base][ks], K_PAD);
+                    wmma::mma_sync(c0, a0, b_frag, c0);
+                    if (has_m1) {
+                        wmma::load_matrix_sync(a1, &smem.ab.x[m_warp_base + 16][ks], K_PAD);
+                        wmma::mma_sync(c1, a1, b_frag, c1);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (has_m0) {
+            wmma::store_matrix_sync(&smem.c[warp][0][0], c0, 16, wmma::mem_row_major);
+            __syncwarp();
+            const int n0 = row_base + wn * 16;
+            const int m_lim = min(16, nt - m_warp_base);
+            for (int idx = lane; idx < m_lim * 16; idx += 32) {
+                const int m = idx >> 4;
+                const int n = idx & 15;
+                const int p = p0 + m_warp_base + m;
+                const int tok = sorted_tok[p];
+                const int slot = sorted_slot[p];
+                const float w = sorted_w[p];
+                partials_batch[((size_t) tok * top_k + slot) * D_lat + n0 + n] = smem.c[warp][m][n] * w;
+            }
+        }
+        if (has_m1) {
+            __syncwarp();
+            wmma::store_matrix_sync(&smem.c[warp][0][0], c1, 16, wmma::mem_row_major);
+            __syncwarp();
+            const int n0 = row_base + wn * 16;
+            const int m_lim = min(16, nt - (m_warp_base + 16));
+            for (int idx = lane; idx < m_lim * 16; idx += 32) {
+                const int m = idx >> 4;
+                const int n = idx & 15;
+                const int p = p0 + m_warp_base + 16 + m;
+                const int tok = sorted_tok[p];
+                const int slot = sorted_slot[p];
+                const float w = sorted_w[p];
+                partials_batch[((size_t) tok * top_k + slot) * D_lat + n0 + n] = smem.c[warp][m][n] * w;
+            }
+        }
+        if (p0 + 64 < end) __syncthreads();
+    }
+}
+
 __global__ void k_mxfp4_reduce_batch_det(
         const float * __restrict__ partials_batch,
         float * __restrict__ out_batch,
@@ -1274,7 +1552,7 @@ __global__ void k_lightning_indexer_scores_batch_wmma(
         const half * __restrict__ idx_k_cache,
         float * __restrict__ scores_batch,
         int pos0, int B, int n_idx_heads, int d_idx, int max_kv) {
-    using namespace nvcuda;
+    
     constexpr int BQ = 64;
     constexpr int BK = 64;
     constexpr int K_PAD = 136; // 128 + 8 halfs padding for bank-conflict-free WMMA smem loads
@@ -2183,6 +2461,22 @@ void launch_mxfp4_grouped_moe_prefill(
         up_qs, up_e, qx_batch, exp_offsets, sorted_tok, qh_sorted, F_exp, relu_clamp);
     k_mxfp4_grouped_down_accum<<<dim3(D_lat / 16, n_expert), 256, 0, stream>>>(
         dn_qs, dn_e, qh_sorted, exp_offsets, sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
+    k_mxfp4_reduce_batch_det<<<dim3((D_lat + 255) / 256, B), 256, 0, stream>>>(
+        partials_batch, out_batch, B, top_k, D_lat);
+}
+
+void launch_mxfp4_grouped_moe_prefill_wmma(
+        const uint4 * up_qs, const uint8_t * up_e,
+        const uint4 * dn_qs, const uint8_t * dn_e,
+        const float * latent_batch,
+        const int32_t * exp_offsets, const int32_t * sorted_tok, const int32_t * sorted_slot,
+        const float * sorted_w,
+        half * h_sorted_f16, float * partials_batch, float * out_batch,
+        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream) {
+    k_mxfp4_grouped_up_wmma<<<dim3(F_exp / 64, n_expert), 256, 0, stream>>>(
+        up_qs, up_e, latent_batch, exp_offsets, sorted_tok, h_sorted_f16, D_lat, F_exp, relu_clamp);
+    k_mxfp4_grouped_down_wmma<<<dim3(D_lat / 64, n_expert), 256, 0, stream>>>(
+        dn_qs, dn_e, h_sorted_f16, exp_offsets, sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
     k_mxfp4_reduce_batch_det<<<dim3((D_lat + 255) / 256, B), 256, 0, stream>>>(
         partials_batch, out_batch, B, top_k, D_lat);
 }
