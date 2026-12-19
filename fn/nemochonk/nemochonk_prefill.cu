@@ -685,7 +685,7 @@ __global__ void k_gdp_conv4_silu_batch(
 
 // In-register 3-step Householder GDP recurrence across B tokens:
 // Loads S[64, 128] ONCE into registers (32 floats/thread), processes ALL B tokens with ZERO HBM2 state traffic, stores ONCE!
-__global__ void k_gdp_householder3_prefill(
+[[maybe_unused]] __global__ void k_gdp_householder3_prefill(
         const float * __restrict__ mixed_batch, // [B, 8448]
         const float * __restrict__ proj_batch,  // [B, 9264] (G at +8448, alpha at +9216, beta at +9228)
         const float * __restrict__ dt_bias,     // [12]
@@ -820,6 +820,172 @@ __global__ void k_gdp_householder3_prefill(
         float4 * row4 = (float4 *)(S + (v_base + vi) * D_K);
         row4[lane] = make_float4(s_reg[vi][0], s_reg[vi][1], s_reg[vi][2], s_reg[vi][3]);
     }
+}
+
+
+// Parallelized V-split GDP prefill kernel: splits D_V=64 across V_SPLITS blocks per head
+// (e.g., 12 heads * 16 splits = 192 blocks across 72 SMs) with double-buffered smem
+// (only 1 __syncthreads() per token) and bit-exact per-row FP32 accumulation order.
+template <int V_SPLITS>
+__global__ void k_gdp_householder3_prefill_split(
+        const float * __restrict__ mixed_batch, // [B, 8448]
+        const float * __restrict__ proj_batch,  // [B, 9264]
+        const float * __restrict__ dt_bias,     // [12]
+        const float * __restrict__ ssm_a,       // [12]
+        float * __restrict__ state,             // [12, 64, 128]
+        float * __restrict__ out_batch,         // [B, 768] (pre-rmsnorm y)
+        int B, int n_heads) {
+    constexpr int D_K = 128, D_V = 64, R = 3;
+    constexpr int V_PER_BLK = D_V / V_SPLITS;
+    constexpr int V_PER_WARP = V_PER_BLK / 4;
+    static_assert(V_PER_BLK >= 4 && (V_PER_BLK % 4) == 0, "V_PER_BLK must be multiple of 4");
+
+    const int h = blockIdx.x;
+    const int v_blk = blockIdx.y * V_PER_BLK;
+    const int tid = threadIdx.x; // 128 threads = 4 warps
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int v_base = v_blk + warp * V_PER_WARP;
+    const int channels = n_heads * (D_K + R * (D_K + D_V));
+
+    float * S = state + (size_t) h * D_V * D_K;
+    float s_reg[V_PER_WARP][4];
+    #pragma unroll
+    for (int vi = 0; vi < V_PER_WARP; ++vi) {
+        const float4 * row4 = (const float4 *)(S + (v_base + vi) * D_K);
+        float4 tmp = __ldg(row4 + lane);
+        s_reg[vi][0] = tmp.x; s_reg[vi][1] = tmp.y; s_reg[vi][2] = tmp.z; s_reg[vi][3] = tmp.w;
+    }
+
+    __shared__ float s_q[2][D_K];
+    __shared__ float s_k[2][R][D_K];
+    __shared__ float s_v[2][R][V_PER_BLK];
+    __shared__ float s_g[2][V_PER_BLK];
+    __shared__ float s_beta[2][R];
+    __shared__ float s_decay[2];
+
+    const float a_h = ssm_a[h];
+    const float dt_h = dt_bias[h];
+    const int q_off = h * D_K;
+    const int k_base = n_heads * D_K;
+    const int v_off_base = k_base + R * n_heads * D_K;
+
+    for (int t = 0; t < B; ++t) {
+        const int buf = t & 1;
+        const float * mx = mixed_batch + (size_t) t * channels;
+        const float * pr = proj_batch + (size_t) t * 9264;
+        const float * gate_t  = pr + 8448 + h * D_V;
+        const float * alpha_t = pr + 9216;
+        const float * beta_t  = pr + 9228;
+
+        if (warp == 0) {
+            float4 qv = __ldg((const float4 *)(mx + q_off + lane * 4));
+            float n2 = warp_sum(qv.x*qv.x + qv.y*qv.y + qv.z*qv.z + qv.w*qv.w);
+            float iq = rsqrtf(__shfl_sync(0xFFFFFFFFu, n2, 0) + 1e-6f) * rsqrtf((float) D_K);
+            *(float4 *)(s_q[buf] + lane * 4) = make_float4(qv.x*iq, qv.y*iq, qv.z*iq, qv.w*iq);
+            if (lane < V_PER_BLK) {
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float * vp = mx + v_off_base + (r * n_heads + h) * D_V;
+                    s_v[buf][r][lane] = __ldg(vp + v_blk + lane);
+                }
+                s_g[buf][lane] = silu_f32(__ldg(gate_t + v_blk + lane));
+            }
+        } else {
+            int r = warp - 1;
+            const float * kp = mx + k_base + (r * n_heads + h) * D_K;
+            float4 kv = __ldg((const float4 *)(kp + lane * 4));
+            float n2 = warp_sum(kv.x*kv.x + kv.y*kv.y + kv.z*kv.z + kv.w*kv.w);
+            float ik = rsqrtf(__shfl_sync(0xFFFFFFFFu, n2, 0) + 1e-6f);
+            *(float4 *)(s_k[buf][r] + lane * 4) = make_float4(kv.x*ik, kv.y*ik, kv.z*ik, kv.w*ik);
+            if (warp == 1 && lane == 0) {
+                float g = softplus_f32(__ldg(alpha_t + h) + dt_h) * a_h;
+                s_decay[buf] = expf(g);
+                #pragma unroll
+                for (int rr = 0; rr < R; ++rr) {
+                    s_beta[buf][rr] = 1.0f / (1.0f + expf(-__ldg(beta_t + rr * n_heads + h)));
+                }
+            }
+        }
+        __syncthreads();
+
+        const float dec = s_decay[buf];
+        #pragma unroll
+        for (int vi = 0; vi < V_PER_WARP; ++vi) {
+            s_reg[vi][0] *= dec; s_reg[vi][1] *= dec; s_reg[vi][2] *= dec; s_reg[vi][3] *= dec;
+        }
+
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float4 kv = *(const float4 *)(s_k[buf][r] + lane * 4);
+            float br = s_beta[buf][r];
+            #pragma unroll
+            for (int vi = 0; vi < V_PER_WARP; ++vi) {
+                float dot = s_reg[vi][0]*kv.x + s_reg[vi][1]*kv.y + s_reg[vi][2]*kv.z + s_reg[vi][3]*kv.w;
+                dot = warp_sum(dot);
+                float delta = br * (s_v[buf][r][warp * V_PER_WARP + vi] - __shfl_sync(0xFFFFFFFFu, dot, 0));
+                s_reg[vi][0] = fmaf(delta, kv.x, s_reg[vi][0]);
+                s_reg[vi][1] = fmaf(delta, kv.y, s_reg[vi][1]);
+                s_reg[vi][2] = fmaf(delta, kv.z, s_reg[vi][2]);
+                s_reg[vi][3] = fmaf(delta, kv.w, s_reg[vi][3]);
+            }
+        }
+
+        float4 qv = *(const float4 *)(s_q[buf] + lane * 4);
+        float * out_t = out_batch + (size_t) t * (n_heads * D_V) + h * D_V;
+        #pragma unroll
+        for (int vi = 0; vi < V_PER_WARP; ++vi) {
+            float dot = s_reg[vi][0]*qv.x + s_reg[vi][1]*qv.y + s_reg[vi][2]*qv.z + s_reg[vi][3]*qv.w;
+            dot = warp_sum(dot);
+            if (lane == 0) {
+                out_t[v_base + vi] = dot * s_g[buf][warp * V_PER_WARP + vi];
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int vi = 0; vi < V_PER_WARP; ++vi) {
+        float4 * row4 = (float4 *)(S + (v_base + vi) * D_K);
+        row4[lane] = make_float4(s_reg[vi][0], s_reg[vi][1], s_reg[vi][2], s_reg[vi][3]);
+    }
+}
+
+__global__ void k_gdp_head_rmsnorm_batch(
+        float * __restrict__ out_batch,      // [B, n_heads * 64]
+        const float * __restrict__ ssm_norm, // [n_heads * 64]
+        int B, int n_heads, float rms_eps) {
+    constexpr int D_V = 64;
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x; // 64 threads
+    if (t >= B) return;
+
+    __shared__ float s_y[D_V];
+    __shared__ float s_red[8];
+
+    float * p = out_batch + (size_t) t * (n_heads * D_V) + h * D_V;
+    float yv = p[tid];
+    s_y[tid] = yv;
+    __syncthreads();
+
+    if (tid < 8) {
+        float w_ss = 0.0f;
+        #pragma unroll
+        for (int vi = 0; vi < 8; ++vi) {
+            float v = s_y[tid * 8 + vi];
+            w_ss += v * v;
+        }
+        s_red[tid] = w_ss;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_red[w];
+        s_red[0] = rsqrtf(tot / (float) D_V + rms_eps);
+    }
+    __syncthreads();
+    p[tid] = yv * s_red[0] * ssm_norm[h * D_V + tid];
 }
 
 // ---------------- 6. Batched Causal NoPE MQA Prefill ----------------
@@ -2020,8 +2186,11 @@ void launch_gdp_prefill_f32(
         float * ssm_state, float * out_batch, int B, int n_heads, float rms_eps, cudaStream_t stream) {
     const int channels = n_heads * (128 + 3 * (128 + 64));
     k_gdp_conv4_silu_batch<<<(channels + 255) / 256, 256, 0, stream>>>(proj_batch, conv_state, conv_w, mixed_batch, B, channels);
-    k_gdp_householder3_prefill<<<n_heads, 256, 0, stream>>>(
-        mixed_batch, proj_batch, dt_bias, ssm_a, ssm_norm, ssm_state, out_batch, B, n_heads, rms_eps);
+    constexpr int V_SPLITS = 16; // 12 heads * 16 splits = 192 blocks across 72 SMs
+    k_gdp_householder3_prefill_split<V_SPLITS><<<dim3(n_heads, V_SPLITS), 128, 0, stream>>>(
+        mixed_batch, proj_batch, dt_bias, ssm_a, ssm_state, out_batch, B, n_heads);
+    k_gdp_head_rmsnorm_batch<<<dim3(n_heads, B), 64, 0, stream>>>(
+        out_batch, ssm_norm, B, n_heads, rms_eps);
 }
 
 void launch_kv_cache_append_f16_batch(
