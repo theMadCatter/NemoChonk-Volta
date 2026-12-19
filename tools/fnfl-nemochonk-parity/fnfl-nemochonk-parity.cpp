@@ -167,19 +167,58 @@ int main(int argc, char ** argv) {
 
         std::vector<int32_t> prompt;
         prompt.reserve((size_t) bench_longctx);
-        prompt.insert(prompt.end(), p_toks.begin(), p_toks.end());
-        const size_t need_mid = ((size_t) bench_longctx > p_toks.size() + s_toks.size())
-                              ? ((size_t) bench_longctx - p_toks.size() - s_toks.size()) : 0;
-        size_t pos_c = 0;
-        while (prompt.size() < p_toks.size() + need_mid && !c_toks.empty()) {
-            size_t take = std::min(c_toks.size() - pos_c, p_toks.size() + need_mid - prompt.size());
-            prompt.insert(prompt.end(), c_toks.begin() + pos_c, c_toks.begin() + pos_c + take);
-            pos_c = (pos_c + take) % c_toks.size();
+        // Optional needle depth (benchmark-only): NEMOCHONK_NEEDLE_DEPTH=<percent 0..100>
+        // moves the calibration-ID record into the haystack at that depth. Unset = original layout (near the start).
+        const char * env_depth = std::getenv("NEMOCHONK_NEEDLE_DEPTH");
+        const bool depth_mode = env_depth && *env_depth;
+        const double depth_pct = depth_mode ? std::atof(env_depth) : 0.0;
+        std::vector<int32_t> pre_toks = p_toks, suf_toks = s_toks, needle_toks;
+        if (depth_mode) {
+            pre_toks = tokenize_str(
+                "[SYSTEM_PROMPT]You are a precise assistant.[/SYSTEM_PROMPT]"
+                "[INST]Below is a long reference codebase dump:\n", true);
+            needle_toks = tokenize_str(
+                "\n\nIMPORTANT RECORD FOR AUDIT: The observatory telescope calibration ID is "
+                "\"COBALT-V100-7394-NEBULA\". Remember this exact calibration ID.\n\n", false);
+            suf_toks = tokenize_str(
+                "\n\nEnd of reference codebase dump.\n"
+                "Question: Based on the IMPORTANT RECORD FOR AUDIT somewhere in this message, "
+                "what is the exact observatory telescope calibration ID? Reply with the exact calibration ID "
+                "and a brief 2-sentence explanation of why it was found.[/INST]", false);
         }
-        prompt.insert(prompt.end(), s_toks.begin(), s_toks.end());
+        prompt.insert(prompt.end(), pre_toks.begin(), pre_toks.end());
+        const size_t fixed = pre_toks.size() + suf_toks.size() + needle_toks.size();
+        const size_t need_mid = ((size_t) bench_longctx > fixed) ? ((size_t) bench_longctx - fixed) : 0;
+        const size_t before = depth_mode ? (size_t) (depth_pct / 100.0 * (double) need_mid) : 0;
+        size_t pos_c = 0;
+        auto fill_hay = [&](size_t count) {
+            size_t added = 0;
+            while (added < count && !c_toks.empty()) {
+                size_t take = std::min(c_toks.size() - pos_c, count - added);
+                prompt.insert(prompt.end(), c_toks.begin() + pos_c, c_toks.begin() + pos_c + take);
+                pos_c = (pos_c + take) % c_toks.size();
+                added += take;
+            }
+        };
+        fill_hay(before);
+        const size_t needle_at = prompt.size();
+        prompt.insert(prompt.end(), needle_toks.begin(), needle_toks.end());
+        fill_hay(need_mid - before);
+        prompt.insert(prompt.end(), suf_toks.begin(), suf_toks.end());
         const int n_prompt = (int) prompt.size();
-        std::printf("  Prompt built: %d tokens (prefix=%zu, haystack=%zu, suffix=%zu; needle at tok ~20..50)\n",
-                    n_prompt, p_toks.size(), need_mid, s_toks.size());
+        if (n_prompt + 160 > max_ctx) {
+            std::fprintf(stderr, "Long-context benchmark: prompt of %d tokens plus decode does not fit in max_ctx=%d (use --max-ctx >= %d)\n",
+                         n_prompt, max_ctx, n_prompt + 160);
+            llama_vocab_free(vocab);
+            return 1;
+        }
+        if (depth_mode) {
+            std::printf("  Prompt built: %d tokens (prefix=%zu, haystack=%zu, suffix=%zu; needle depth %.1f%% at tok ~%zu..%zu)\n",
+                        n_prompt, pre_toks.size(), need_mid, suf_toks.size(), depth_pct, needle_at, needle_at + needle_toks.size());
+        } else {
+            std::printf("  Prompt built: %d tokens (prefix=%zu, haystack=%zu, suffix=%zu; needle at tok ~20..50)\n",
+                        n_prompt, p_toks.size(), need_mid, s_toks.size());
+        }
         std::fflush(stdout);
 
         // 1. Prefill in 16384-token progress chunks
