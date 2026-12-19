@@ -1422,10 +1422,8 @@ struct NemochonkEngine::Impl {
                 } else {
                     gemm4(cc, lw.mqa_w_qkvi, cc.d_pf_cur, cc.d_pf_dsa_proj, 2688, D);
                     if (r == 0) {
-                        for (int b = 0; b < B; ++b) {
-                            launch_layernorm_f32(cc.d_pf_dsa_proj + (size_t) b * 2688 + 2560,
-                                                 lw.idx_k_norm_w, lw.idx_k_norm_b, cc.d_pf_idx_k + (size_t) b * 128, 128, c.ln_eps, cc.stream);
-                        }
+                        launch_layernorm_strided_batch(cc.d_pf_dsa_proj, 2688, 2560,
+                                                       lw.idx_k_norm_w, lw.idx_k_norm_b, cc.d_pf_idx_k, B, 128, c.ln_eps, cc.stream);
                         if (sparse) {
                             launch_layernorm_batch(cc.d_pf_cur, lw.idx_q_norm_w, lw.idx_q_norm_b, cc.d_pf_idx_q_in, B, D, c.ln_eps, cc.stream);
                             gemm4(cc, lw.idx_q_b, cc.d_pf_idx_q_in, cc.d_pf_idx_q, 512, D);
@@ -2175,11 +2173,9 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                     impl_->gemm_q8_tc(cc, lw.gdp_wo, cc.d_pf_gdp_out, cc.d_pf_ar_buf, B, D, 768);
                 } else {
                     impl_->gemm_q8_tc(cc, lw.mqa_w_qkvi, cc.d_pf_cur, cc.d_pf_dsa_proj, B, 2688, D);
-                    // Extract idx_k_raw (stride 2688, offset 2560) -> layernorm into d_pf_idx_k [B, 128]
-                    for (int b = 0; b < B; ++b) {
-                        launch_layernorm_f32(cc.d_pf_dsa_proj + (size_t) b * 2688 + 2560,
-                                             lw.idx_k_norm_w, lw.idx_k_norm_b, cc.d_pf_idx_k + (size_t) b * 128, 128, c.ln_eps, cc.stream);
-                    }
+                    // Extract idx_k_raw (stride 2688, offset 2560) -> batched strided layernorm into d_pf_idx_k [B, 128]
+                    launch_layernorm_strided_batch(cc.d_pf_dsa_proj, 2688, 2560,
+                                                   lw.idx_k_norm_w, lw.idx_k_norm_b, cc.d_pf_idx_k, B, 128, c.ln_eps, cc.stream);
                     if (!impl_->use_kv_gpu) {
                         launch_kv_cache_append_f16_batch(cc.d_pf_dsa_proj, cc.d_pf_idx_k,
                                                          ls.k_cache, ls.v_cache, ls.idx_k_cache, cur_pos0, B, 256, 128, cc.stream);
