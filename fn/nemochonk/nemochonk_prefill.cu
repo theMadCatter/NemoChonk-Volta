@@ -458,55 +458,70 @@ __global__ void k_mxfp4_grouped_up_q8(
     const int32_t w2_2l = decode_4_mxfp4_lo(q2.z),      w2_2h = decode_4_mxfp4_lo(q2.z >> 4);
     const int32_t w2_3l = decode_4_mxfp4_lo(q2.w),      w2_3h = decode_4_mxfp4_lo(q2.w >> 4);
 
-    __shared__ BlockQ8_1 s_qx[24];
-    __shared__ float s_out[32];
+    constexpr int TM = 4;
+    __shared__ BlockQ8_1 s_qx[TM][24];
+    __shared__ float s_out[TM][32];
     const int nb_out = F_exp >> 5;
 
-    // Loop over all tokens assigned to expert e — WEIGHTS STAY IN REGISTERS!!
-    for (int p = start; p < end; ++p) {
-        const int tok = sorted_tok[p];
-        const BlockQ8_1 * src_q = qx_batch + (size_t) tok * 24;
-        if (tid < 24 * 9) {
-            ((uint32_t *) s_qx)[tid] = __ldg(((const uint32_t *) src_q) + tid);
+    // Process up to 4 tokens per tile: 1 load barrier + 4-warp parallel Q8_1 emit (bit-exact!)
+    for (int p0 = start; p0 < end; p0 += TM) {
+        const int nt = min(TM, end - p0);
+        // Cooperatively load nt * 24 BlockQ8_1 (nt * 216 uint32_t) into s_qx
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            if (t < nt && tid < 24 * 9) {
+                const int tok = sorted_tok[p0 + t];
+                const uint32_t * src_u32 = (const uint32_t *)(qx_batch + (size_t) tok * 24);
+                ((uint32_t *) s_qx[t])[tid] = __ldg(src_u32 + tid);
+            }
         }
         __syncthreads();
 
-        float acc = 0.0f;
-        {
-            const BlockQ8_1 & x = s_qx[l8];
-            int32_t id = 0;
-            id = __dp4a(w0_0l, x.q_lo[0], id); id = __dp4a(w0_0h, x.q_hi[0], id);
-            id = __dp4a(w0_1l, x.q_lo[1], id); id = __dp4a(w0_1h, x.q_hi[1], id);
-            id = __dp4a(w0_2l, x.q_lo[2], id); id = __dp4a(w0_2h, x.q_hi[2], id);
-            id = __dp4a(w0_3l, x.q_lo[3], id); id = __dp4a(w0_3h, x.q_hi[3], id);
-            acc = fmaf((float) id, sc0 * x.d, acc);
+        float acc[TM] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            if (t < nt) {
+                const BlockQ8_1 & x0 = s_qx[t][l8];
+                int32_t id0 = 0;
+                id0 = __dp4a(w0_0l, x0.q_lo[0], id0); id0 = __dp4a(w0_0h, x0.q_hi[0], id0);
+                id0 = __dp4a(w0_1l, x0.q_lo[1], id0); id0 = __dp4a(w0_1h, x0.q_hi[1], id0);
+                id0 = __dp4a(w0_2l, x0.q_lo[2], id0); id0 = __dp4a(w0_2h, x0.q_hi[2], id0);
+                id0 = __dp4a(w0_3l, x0.q_lo[3], id0); id0 = __dp4a(w0_3h, x0.q_hi[3], id0);
+                float a = fmaf((float) id0, sc0 * x0.d, 0.0f);
+
+                const BlockQ8_1 & x1 = s_qx[t][l8 + 8];
+                int32_t id1 = 0;
+                id1 = __dp4a(w1_0l, x1.q_lo[0], id1); id1 = __dp4a(w1_0h, x1.q_hi[0], id1);
+                id1 = __dp4a(w1_1l, x1.q_lo[1], id1); id1 = __dp4a(w1_1h, x1.q_hi[1], id1);
+                id1 = __dp4a(w1_2l, x1.q_lo[2], id1); id1 = __dp4a(w1_2h, x1.q_hi[2], id1);
+                id1 = __dp4a(w1_3l, x1.q_lo[3], id1); id1 = __dp4a(w1_3h, x1.q_hi[3], id1);
+                a = fmaf((float) id1, sc1 * x1.d, a);
+
+                const BlockQ8_1 & x2 = s_qx[t][l8 + 16];
+                int32_t id2 = 0;
+                id2 = __dp4a(w2_0l, x2.q_lo[0], id2); id2 = __dp4a(w2_0h, x2.q_hi[0], id2);
+                id2 = __dp4a(w2_1l, x2.q_lo[1], id2); id2 = __dp4a(w2_1h, x2.q_hi[1], id2);
+                id2 = __dp4a(w2_2l, x2.q_lo[2], id2); id2 = __dp4a(w2_2h, x2.q_hi[2], id2);
+                id2 = __dp4a(w2_3l, x2.q_lo[3], id2); id2 = __dp4a(w2_3h, x2.q_hi[3], id2);
+                a = fmaf((float) id2, sc2 * x2.d, a);
+
+                a += __shfl_down_sync(0xFFFFFFFFu, a, 4);
+                a += __shfl_down_sync(0xFFFFFFFFu, a, 2);
+                a += __shfl_down_sync(0xFFFFFFFFu, a, 1);
+                acc[t] = a;
+            }
         }
-        {
-            const BlockQ8_1 & x = s_qx[l8 + 8];
-            int32_t id = 0;
-            id = __dp4a(w1_0l, x.q_lo[0], id); id = __dp4a(w1_0h, x.q_hi[0], id);
-            id = __dp4a(w1_1l, x.q_lo[1], id); id = __dp4a(w1_1h, x.q_hi[1], id);
-            id = __dp4a(w1_2l, x.q_lo[2], id); id = __dp4a(w1_2h, x.q_hi[2], id);
-            id = __dp4a(w1_3l, x.q_lo[3], id); id = __dp4a(w1_3h, x.q_hi[3], id);
-            acc = fmaf((float) id, sc1 * x.d, acc);
+        if (l8 == 0) {
+            #pragma unroll
+            for (int t = 0; t < TM; ++t) {
+                if (t < nt) s_out[t][warp * 4 + sub_row] = soft_relu_sqr(acc[t], relu_clamp);
+            }
         }
-        {
-            const BlockQ8_1 & x = s_qx[l8 + 16];
-            int32_t id = 0;
-            id = __dp4a(w2_0l, x.q_lo[0], id); id = __dp4a(w2_0h, x.q_hi[0], id);
-            id = __dp4a(w2_1l, x.q_lo[1], id); id = __dp4a(w2_1h, x.q_hi[1], id);
-            id = __dp4a(w2_2l, x.q_lo[2], id); id = __dp4a(w2_2h, x.q_hi[2], id);
-            id = __dp4a(w2_3l, x.q_lo[3], id); id = __dp4a(w2_3h, x.q_hi[3], id);
-            acc = fmaf((float) id, sc2 * x.d, acc);
-        }
-        acc += __shfl_down_sync(0xFFFFFFFFu, acc, 4);
-        acc += __shfl_down_sync(0xFFFFFFFFu, acc, 2);
-        acc += __shfl_down_sync(0xFFFFFFFFu, acc, 1);
-        if (l8 == 0) s_out[warp * 4 + sub_row] = soft_relu_sqr(acc, relu_clamp);
         __syncthreads();
 
-        if (warp == 0) {
-            float v = s_out[lane];
+        // Warps 0..nt-1 quantize all nt tokens in parallel!
+        if (warp < nt) {
+            float v = s_out[warp][lane];
             float amax = fabsf(v);
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
@@ -517,7 +532,7 @@ __global__ void k_mxfp4_grouped_up_q8(
             int32_t s2 = __shfl_down_sync(0xFFFFFFFFu, qi, 2);
             int32_t s3 = __shfl_down_sync(0xFFFFFFFFu, qi, 3);
             int32_t packed = qi | (s1 << 8) | (s2 << 16) | (s3 << 24);
-            BlockQ8_1 & dst = qh_sorted[(size_t) p * nb_out + blockIdx.x];
+            BlockQ8_1 & dst = qh_sorted[(size_t)(p0 + warp) * nb_out + blockIdx.x];
             if (lane == 0) dst.d = d;
             if ((lane & 3) == 0) {
                 int g = lane >> 2;
@@ -525,7 +540,7 @@ __global__ void k_mxfp4_grouped_up_q8(
                 else       dst.q_hi[g - 4] = packed;
             }
         }
-        __syncthreads();
+        if (p0 + TM < end) __syncthreads();
     }
 }
 
@@ -572,73 +587,65 @@ __global__ void k_mxfp4_grouped_down_accum(
         sc1b = e8m0_to_fp32_half(__ldg(e_dn + base1 + lane + 32));
     }
 
-    __shared__ BlockQ8_1 s_qh[64];
+    constexpr int TM = 4;
+    __shared__ BlockQ8_1 s_qh[TM][64];
     const int n_u32 = nb * 9;
 
-    for (int p = start; p < end; ++p) {
-        const uint32_t * src = (const uint32_t *)(qh_sorted + (size_t) p * nb);
-        uint32_t * dst = (uint32_t *) s_qh;
-        for (int i = tid; i < n_u32; i += 256) dst[i] = __ldg(src + i);
+    // Decode each MXFP4 word ONCE per 4-token tile (4x less decode ALU, 4x fewer barriers, bit-exact!)
+    auto dot4_block = [&](const uint4 & q, float sc, int b_idx, int nt, float acc[TM]) {
+        int32_t id[TM] = {0, 0, 0, 0};
+        const int32_t wl0 = decode_4_mxfp4_lo(q.x),      wh0 = decode_4_mxfp4_lo(q.x >> 4);
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) if (t < nt) { id[t] = __dp4a(wl0, s_qh[t][b_idx].q_lo[0], id[t]); id[t] = __dp4a(wh0, s_qh[t][b_idx].q_hi[0], id[t]); }
+        const int32_t wl1 = decode_4_mxfp4_lo(q.y),      wh1 = decode_4_mxfp4_lo(q.y >> 4);
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) if (t < nt) { id[t] = __dp4a(wl1, s_qh[t][b_idx].q_lo[1], id[t]); id[t] = __dp4a(wh1, s_qh[t][b_idx].q_hi[1], id[t]); }
+        const int32_t wl2 = decode_4_mxfp4_lo(q.z),      wh2 = decode_4_mxfp4_lo(q.z >> 4);
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) if (t < nt) { id[t] = __dp4a(wl2, s_qh[t][b_idx].q_lo[2], id[t]); id[t] = __dp4a(wh2, s_qh[t][b_idx].q_hi[2], id[t]); }
+        const int32_t wl3 = decode_4_mxfp4_lo(q.w),      wh3 = decode_4_mxfp4_lo(q.w >> 4);
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) if (t < nt) { id[t] = __dp4a(wl3, s_qh[t][b_idx].q_lo[3], id[t]); id[t] = __dp4a(wh3, s_qh[t][b_idx].q_hi[3], id[t]); }
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) if (t < nt) acc[t] = fmaf((float) id[t], sc * s_qh[t][b_idx].d, acc[t]);
+    };
+
+    for (int p0 = start; p0 < end; p0 += TM) {
+        const int nt = min(TM, end - p0);
+        const int total_u32 = nt * n_u32;
+        const uint32_t * src_base = (const uint32_t *)(qh_sorted + (size_t) p0 * nb);
+        for (int i = tid; i < total_u32; i += 256) {
+            int t = i / n_u32;
+            int rem = i - t * n_u32;
+            ((uint32_t *) s_qh[t])[rem] = __ldg(src_base + i);
+        }
         __syncthreads();
 
-        float acc0 = 0.0f, acc1 = 0.0f;
-        {
-            const BlockQ8_1 & x = s_qh[lane];
-            int32_t id0 = 0, id1 = 0;
-            id0 = __dp4a(decode_4_mxfp4_lo(q0a.x),      x.q_lo[0], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0a.x >> 4), x.q_hi[0], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0a.y),      x.q_lo[1], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0a.y >> 4), x.q_hi[1], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0a.z),      x.q_lo[2], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0a.z >> 4), x.q_hi[2], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0a.w),      x.q_lo[3], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0a.w >> 4), x.q_hi[3], id0);
-            acc0 = fmaf((float) id0, sc0a * x.d, acc0);
-
-            id1 = __dp4a(decode_4_mxfp4_lo(q1a.x),      x.q_lo[0], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1a.x >> 4), x.q_hi[0], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1a.y),      x.q_lo[1], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1a.y >> 4), x.q_hi[1], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1a.z),      x.q_lo[2], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1a.z >> 4), x.q_hi[2], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1a.w),      x.q_lo[3], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1a.w >> 4), x.q_hi[3], id1);
-            acc1 = fmaf((float) id1, sc1a * x.d, acc1);
-        }
+        float acc0[TM] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[TM] = {0.0f, 0.0f, 0.0f, 0.0f};
+        dot4_block(q0a, sc0a, lane, nt, acc0);
+        dot4_block(q1a, sc1a, lane, nt, acc1);
         if (has_b) {
-            const BlockQ8_1 & x = s_qh[lane + 32];
-            int32_t id0 = 0, id1 = 0;
-            id0 = __dp4a(decode_4_mxfp4_lo(q0b.x),      x.q_lo[0], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0b.x >> 4), x.q_hi[0], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0b.y),      x.q_lo[1], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0b.y >> 4), x.q_hi[1], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0b.z),      x.q_lo[2], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0b.z >> 4), x.q_hi[2], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0b.w),      x.q_lo[3], id0);
-            id0 = __dp4a(decode_4_mxfp4_lo(q0b.w >> 4), x.q_hi[3], id0);
-            acc0 = fmaf((float) id0, sc0b * x.d, acc0);
-
-            id1 = __dp4a(decode_4_mxfp4_lo(q1b.x),      x.q_lo[0], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1b.x >> 4), x.q_hi[0], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1b.y),      x.q_lo[1], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1b.y >> 4), x.q_hi[1], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1b.z),      x.q_lo[2], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1b.z >> 4), x.q_hi[2], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1b.w),      x.q_lo[3], id1);
-            id1 = __dp4a(decode_4_mxfp4_lo(q1b.w >> 4), x.q_hi[3], id1);
-            acc1 = fmaf((float) id1, sc1b * x.d, acc1);
+            dot4_block(q0b, sc0b, lane + 32, nt, acc0);
+            dot4_block(q1b, sc1b, lane + 32, nt, acc1);
         }
-        acc0 = warp_sum(acc0);
-        acc1 = warp_sum(acc1);
-        if (lane == 0) {
-            const int tok = sorted_tok[p];
-            const int slot = sorted_slot[p];
-            const float w = sorted_w[p];
-            float * dst_p = partials_batch + ((size_t) tok * top_k + slot) * D_lat;
-            dst_p[row0]     = acc0 * w;
-            dst_p[row0 + 1] = acc1 * w;
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            if (t < nt) {
+                float a0 = warp_sum(acc0[t]);
+                float a1 = warp_sum(acc1[t]);
+                if (lane == 0) {
+                    const int p = p0 + t;
+                    const int tok = sorted_tok[p];
+                    const int slot = sorted_slot[p];
+                    const float w = sorted_w[p];
+                    float * dst_p = partials_batch + ((size_t) tok * top_k + slot) * D_lat;
+                    dst_p[row0]     = a0 * w;
+                    dst_p[row0 + 1] = a1 * w;
+                }
+            }
         }
-        __syncthreads();
+        if (p0 + TM < end) __syncthreads();
     }
 }
 
