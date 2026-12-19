@@ -2803,6 +2803,269 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
     return accepted + 1;
 }
 
+namespace {
+struct SpecCand { int32_t id; float p; };
+
+static inline double xorshift64_uniform01(uint64_t & state) {
+    if (state == 0) state = 0x9e3779b97f4a7c15ULL;
+    uint64_t x = state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    state = x;
+    return (double)((x * 2685821657736338717ULL) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static void build_filtered_dist(const float * logits, int V, float temperature,
+                                float top_p, int top_k, std::vector<SpecCand> & out) {
+    out.clear();
+    float max_l = logits[0];
+    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
+    // Tight threshold first: exp(-12) = 6e-6; cap candidates at 512 via nth_element before exp/sort!
+    const float thresh = max_l - 12.0f * temperature;
+    out.reserve(1024);
+    for (int i = 0; i < V; ++i) {
+        if (logits[i] >= thresh) out.push_back({i, logits[i]});
+    }
+    const int cap = (top_k > 0 && top_k < 512) ? top_k : 512;
+    if ((int) out.size() > cap) {
+        std::nth_element(out.begin(), out.begin() + cap, out.end(),
+                         [](const SpecCand & a, const SpecCand & b) { return a.p > b.p; });
+        out.resize((size_t) cap);
+    }
+    const float inv_t = 1.0f / temperature;
+    double sum = 0.0;
+    for (auto & c : out) {
+        c.p = std::exp((c.p - max_l) * inv_t);
+        sum += c.p;
+    }
+    if (sum <= 0.0) { out.resize(1); out[0].p = 1.0f; return; }
+    const float inv_sum = (float)(1.0 / sum);
+    for (auto & c : out) c.p *= inv_sum;
+
+    if (top_p > 0.0f && top_p < 1.0f && out.size() > 1) {
+        std::sort(out.begin(), out.end(), [](const SpecCand & a, const SpecCand & b) { return a.p > b.p; });
+        double cum = 0.0;
+        size_t keep = 0;
+        for (size_t i = 0; i < out.size(); ++i) {
+            cum += out[i].p;
+            keep = i + 1;
+            if (cum >= top_p) break;
+        }
+        out.resize(keep);
+        double renorm = 0.0;
+        for (const auto & c : out) renorm += c.p;
+        if (renorm > 0.0) {
+            const float inv_r = (float)(1.0 / renorm);
+            for (auto & c : out) c.p *= inv_r;
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const SpecCand & a, const SpecCand & b) { return a.id < b.id; });
+}
+
+static int32_t sample_from_dist(const std::vector<SpecCand> & dist, uint64_t & rng_state) {
+    double u = xorshift64_uniform01(rng_state);
+    double acc = 0.0;
+    for (const auto & c : dist) {
+        acc += c.p;
+        if (u <= acc) return c.id;
+    }
+    return dist.back().id;
+}
+
+static float lookup_prob(const std::vector<SpecCand> & dist, int32_t id) {
+    auto it = std::lower_bound(dist.begin(), dist.end(), id,
+                               [](const SpecCand & c, int32_t key) { return c.id < key; });
+    return (it != dist.end() && it->id == id) ? it->p : 0.0f;
+}
+
+static int32_t sample_residual_dist(const std::vector<SpecCand> & p_dist,
+                                    const std::vector<SpecCand> & q_dist,
+                                    uint64_t & rng_state) {
+    std::vector<SpecCand> res;
+    res.reserve(p_dist.size());
+    double z = 0.0;
+    size_t i = 0, j = 0;
+    while (i < p_dist.size()) {
+        int32_t id = p_dist[i].id;
+        float pv = p_dist[i].p;
+        while (j < q_dist.size() && q_dist[j].id < id) ++j;
+        float qv = (j < q_dist.size() && q_dist[j].id == id) ? q_dist[j].p : 0.0f;
+        float diff = pv - qv;
+        if (diff > 0.0f) {
+            res.push_back({id, diff});
+            z += diff;
+        }
+        ++i;
+    }
+    if (z <= 1e-12 || res.empty()) return sample_from_dist(p_dist, rng_state);
+    double u = xorshift64_uniform01(rng_state) * z;
+    double acc = 0.0;
+    for (const auto & c : res) {
+        acc += c.p;
+        if (u <= acc) return c.id;
+    }
+    return res.back().id;
+}
+} // anonymous namespace
+
+int NemochonkEngine::step_sampled_mtp(int32_t last_tok, int cur_pos, int draft_k,
+                                      float temperature, float top_p, int top_k, uint64_t & rng_state,
+                                      std::vector<int32_t> & out_tokens) {
+    if (temperature <= 0.0f) {
+        return step_greedy_mtp(last_tok, cur_pos, draft_k, out_tokens);
+    }
+    Gpu0DecodeBoostScope gpu0_boost_scope(impl_->gpu0_boost);
+    if (!impl_->cards[0].has_mtp || draft_k <= 0 || cur_pos <= 0 || cur_pos + 4 >= impl_->max_ctx) {
+        step_greedy(last_tok, cur_pos);
+        std::vector<float> logits;
+        compute_last_logits(logits);
+        std::vector<SpecCand> p_dist;
+        build_filtered_dist(logits.data(), (int) logits.size(), temperature, top_p, top_k, p_dist);
+        int32_t nxt = sample_from_dist(p_dist, rng_state);
+        out_tokens.push_back(nxt);
+        return 1;
+    }
+
+    const int K = std::min(draft_k, 3);
+    const auto & c = impl_->cfg;
+    const int D = c.n_embd;
+    const int V_half = c.n_vocab / 2;
+    impl_->hist_record(last_tok, cur_pos);
+
+    static float * h_pin_logits = nullptr;
+    static int h_pin_vocab = 0;
+    if (h_pin_vocab < c.n_vocab) {
+        if (h_pin_logits) cudaFreeHost(h_pin_logits);
+        cudaHostAlloc(&h_pin_logits, (size_t) c.n_vocab * sizeof(float), cudaHostAllocDefault);
+        h_pin_vocab = c.n_vocab;
+    }
+    auto compute_logits_h = [&](const float * h0, const float * h1) -> const float * {
+        for (int r = 0; r < 2; ++r) {
+            auto & cc = impl_->cards[r];
+            cudaSetDevice(cc.dev_id);
+            launch_q8_0_repacked_gemv_f32(cc.output_local.qs2, cc.output_local.d,
+                                          r == 0 ? h0 : h1, cc.d_logits_half,
+                                          V_half, D, 0.0f, false, cc.stream);
+            cudaMemcpyAsync(h_pin_logits + (size_t) r * V_half, cc.d_logits_half,
+                            (size_t) V_half * sizeof(float), cudaMemcpyDeviceToHost, cc.stream);
+        }
+        for (int r = 0; r < 2; ++r) {
+            cudaSetDevice(impl_->cards[r].dev_id);
+            cudaStreamSynchronize(impl_->cards[r].stream);
+        }
+        return h_pin_logits;
+    };
+
+    auto t0 = std::chrono::steady_clock::now();
+    int32_t drafts[3] = {0, 0, 0};
+    std::vector<SpecCand> q_dists[3];
+    std::vector<float> logits_buf;
+
+    for (int j = 0; j < K; ++j) {
+        const int32_t in_tok = (j == 0) ? last_tok : drafts[j - 1];
+        const float * h0 = (j == 0) ? impl_->cards[0].d_mtp_pending_h : impl_->cards[0].d_mtp_h_out;
+        const float * h1 = (j == 0) ? impl_->cards[1].d_mtp_pending_h : impl_->cards[1].d_mtp_h_out;
+        impl_->run_mtp_step(in_tok, h0, h1, cur_pos - 1 + j, true);
+        const float * ql = compute_logits_h(impl_->cards[0].d_mtp_h_out, impl_->cards[1].d_mtp_h_out);
+        build_filtered_dist(ql, c.n_vocab, temperature, top_p, top_k, q_dists[j]);
+        drafts[j] = sample_from_dist(q_dists[j], rng_state);
+    }
+    auto t1 = std::chrono::steady_clock::now();
+
+    const int32_t v_args[5] = {last_tok, drafts[0], drafts[1], drafts[2], cur_pos};
+    const bool sparse = (cur_pos + 4 > c.indexer_top_k);
+    for (int r = 0; r < 2; ++r) {
+        auto & cc = impl_->cards[r];
+        cudaSetDevice(cc.dev_id);
+        cudaMemcpyAsync(cc.d_v4_args, v_args, sizeof(v_args), cudaMemcpyHostToDevice, cc.stream);
+    }
+    if (impl_->use_kv_gpu) {
+        cudaSetDevice(impl_->kv.dev_id);
+        cudaMemcpyAsync(impl_->kv.d_v4_args, v_args, sizeof(v_args), cudaMemcpyHostToDevice, impl_->kv.stream);
+    }
+    if (impl_->use_cuda_graph && impl_->use_p2p && impl_->ensure_v4_graph(sparse)) {
+        for (int r = 0; r < 2; ++r) {
+            auto & cc = impl_->cards[r];
+            cudaSetDevice(cc.dev_id);
+            cudaGraphLaunch(sparse ? cc.graph_exec_v4_sparse : cc.graph_exec_v4_dense, cc.stream);
+        }
+    } else {
+        impl_->p2p_v4_slot = 0;
+        impl_->enqueue_verify4_body(sparse);
+    }
+
+    // Exact speculative rejection sampling (lazy target logits per position)
+    int accepted = 0;
+    int32_t emitted_toks[4] = {0, 0, 0, 0};
+    std::vector<SpecCand> p_dist;
+    for (int i = 0; i < K; ++i) {
+        const float * pl = compute_logits_h(impl_->cards[0].d_v4_h_out + (size_t) i * D,
+                                            impl_->cards[1].d_v4_h_out + (size_t) i * D);
+        build_filtered_dist(pl, c.n_vocab, temperature, top_p, top_k, p_dist);
+        const float p_d = lookup_prob(p_dist, drafts[i]);
+        const float q_d = lookup_prob(q_dists[i], drafts[i]);
+        const double u = xorshift64_uniform01(rng_state);
+
+        if (q_d > 0.0f && u * (double) q_d <= (double) p_d) {
+            emitted_toks[i] = drafts[i];
+            ++accepted;
+        } else {
+            emitted_toks[i] = sample_residual_dist(p_dist, q_dists[i], rng_state);
+            break;
+        }
+    }
+    if (accepted == K) {
+        const float * pl = compute_logits_h(impl_->cards[0].d_v4_h_out + (size_t) K * D,
+                                            impl_->cards[1].d_v4_h_out + (size_t) K * D);
+        build_filtered_dist(pl, c.n_vocab, temperature, top_p, top_k, p_dist);
+        emitted_toks[K] = sample_from_dist(p_dist, rng_state);
+    }
+    auto t2 = std::chrono::steady_clock::now();
+
+    for (int i = 0; i <= accepted; ++i) {
+        out_tokens.push_back(emitted_toks[i]);
+    }
+
+    // Commit GDP snapshots + MTP pending hidden state + replay accepted drafts into MTP KV
+    for (int r = 0; r < 2; ++r) {
+        auto & cc = impl_->cards[r];
+        cudaSetDevice(cc.dev_id);
+        if (accepted < 3) {
+            for (int l = 0; l < c.n_layer; ++l) {
+                if (cc.v4_conv_snaps[l]) {
+                    launch_gdp_commit_snapshot(cc.v4_conv_snaps[l], cc.states[l].conv_state,
+                                               cc.v4_ssm_snaps[l],  cc.states[l].ssm_state,
+                                               accepted, 8448 * 3, 12 * 64 * 128, cc.stream);
+                }
+            }
+        }
+        cudaMemcpyAsync(cc.d_mtp_pending_h, cc.d_v4_h_out + (size_t) accepted * D,
+                        (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, cc.stream);
+    }
+    for (int j = 1; j <= accepted; ++j) {
+        impl_->run_mtp_step(drafts[j - 1],
+                            impl_->cards[0].d_v4_h_out + (size_t)(j - 1) * D,
+                            impl_->cards[1].d_v4_h_out + (size_t)(j - 1) * D,
+                            cur_pos - 1 + j, false);
+    }
+    for (int i = 0; i <= accepted; ++i) impl_->hist_record(emitted_toks[i], cur_pos + 1 + i);
+    for (int r = 0; r < 2; ++r) {
+        cudaSetDevice(impl_->cards[r].dev_id);
+        cudaStreamSynchronize(impl_->cards[r].stream);
+    }
+    auto t3 = std::chrono::steady_clock::now();
+
+    impl_->mstats.steps++;
+    impl_->mstats.total_drafted  += K;
+    impl_->mstats.total_accepted += accepted;
+    impl_->mstats.total_emitted  += accepted + 1;
+    impl_->mstats.ms_draft  += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    impl_->mstats.ms_verify += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    impl_->mstats.ms_commit += std::chrono::duration<double, std::milli>(t3 - t2).count();
+    return accepted + 1;
+}
+
 void NemochonkEngine::set_prompt_lookup(bool on) { impl_->pld_on = on; }
 long NemochonkEngine::prompt_lookup_hits() const { return impl_->pld_hits; }
 void NemochonkEngine::set_overlap_allreduce(bool on) { impl_->overlap_ar = on; }

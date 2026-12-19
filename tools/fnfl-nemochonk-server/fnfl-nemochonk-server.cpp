@@ -627,7 +627,7 @@ static GenMetrics run_generation(ServerContext & ctx, const std::vector<int32_t>
     GenMetrics gm;
     gm.prompt_tokens = (int) prompt_toks.size();
     const bool greedy = (sp.temperature <= 0.0f);
-    const bool use_mtp = greedy && ctx.use_mtp && ctx.engine.mtp_loaded();
+    const bool use_mtp = ctx.use_mtp && ctx.engine.mtp_loaded();
 
     std::mt19937_64 rng(sp.has_seed ? sp.seed : std::random_device{}());
     std::vector<float> logits;
@@ -668,7 +668,14 @@ static GenMetrics run_generation(ServerContext & ctx, const std::vector<int32_t>
     while (keep_going && pos < ctx.max_ctx - 1) {
         if (use_mtp && (ctx.max_ctx - 1 - pos) >= ctx.draft_k + 1) {
             mtp_out.clear();
-            int em = ctx.engine.step_greedy_mtp(next_tok, pos, ctx.draft_k, mtp_out);
+            int em = 0;
+            if (greedy) {
+                em = ctx.engine.step_greedy_mtp(next_tok, pos, ctx.draft_k, mtp_out);
+            } else {
+                uint64_t rng_st = rng();
+                em = ctx.engine.step_sampled_mtp(next_tok, pos, ctx.draft_k,
+                                                 sp.temperature, sp.top_p, sp.top_k, rng_st, mtp_out);
+            }
             for (int i = 0; i < em && keep_going; ++i) {
                 next_tok = mtp_out[(size_t) i];
                 pos++;

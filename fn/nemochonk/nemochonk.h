@@ -57,6 +57,11 @@ public:
     // Run one lossless greedy MTP speculative step (draft K in 1..3, bit-exact B=4 verify + GDP snapshot commit).
     // Appends the a+1 newly emitted tokens (a accepted drafts + 1 bonus/correction token) to out_tokens.
     int step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k, std::vector<int32_t> & out_tokens);
+    // Lossless speculative rejection sampling MTP step for temperature > 0 (Leviathan et al. 2023).
+    // Uses exact same (temperature, top_p, top_k) filter as server sampling; rng_state is updated in-place.
+    int step_sampled_mtp(int32_t last_tok, int cur_pos, int draft_k,
+                         float temperature, float top_p, int top_k, uint64_t & rng_state,
+                         std::vector<int32_t> & out_tokens);
     void set_prompt_lookup(bool on);
     long prompt_lookup_hits() const;
     void set_splitkv(bool on);
