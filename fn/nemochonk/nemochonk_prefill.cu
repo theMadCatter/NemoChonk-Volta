@@ -1296,6 +1296,81 @@ __global__ void k_kv_cache_append_f16_batch(
 }
 
 // Dense causal NoPE MQA prefill: grid = (H_loc=8, B), 256 threads (8 warps parallel over kv pos!)
+// Shared-KV 8-head MQA prefill (dense): 1 block per query token b, 8 warps = 8 Q heads.
+// All 8 Q heads share K/V loads via 8 KB smem -> 8x less K/V HBM traffic, zero final reduction!
+__global__ void __launch_bounds__(256, 4) k_nope_mqa_prefill_dense_sharedkv(
+        const float * __restrict__ dsa_proj_batch,
+        const half * __restrict__ k_cache,
+        const half * __restrict__ v_cache,
+        float * __restrict__ out_batch,
+        int pos0, int B) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;   // Q head h = 0..7
+    const int lane = tid & 31;   // dims lane*8 .. lane*8+7
+    const int n_attend = pos0 + b + 1;
+    const float scale = rsqrtf(256.0f);
+
+    const float * qp = dsa_proj_batch + (size_t) b * 2688 + (size_t) warp * 256;
+    float4 q0 = __ldg((const float4 *)(qp + lane * 8));
+    float4 q1 = __ldg((const float4 *)(qp + lane * 8 + 4));
+    q0.x *= scale; q0.y *= scale; q0.z *= scale; q0.w *= scale;
+    q1.x *= scale; q1.y *= scale; q1.z *= scale; q1.w *= scale;
+
+    float m = -1e38f, l = 0.0f;
+    float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+
+    __shared__ uint4 s_k[8][32];
+    __shared__ uint4 s_v[8][32];
+
+    for (int t0 = 0; t0 < n_attend; t0 += 8) {
+        const int t_load = t0 + warp;
+        if (t_load < n_attend) {
+            s_k[warp][lane] = __ldg((const uint4 *)(k_cache + (size_t) t_load * 256 + lane * 8));
+            s_v[warp][lane] = __ldg((const uint4 *)(v_cache + (size_t) t_load * 256 + lane * 8));
+        }
+        __syncthreads();
+
+        const int j_lim = min(8, n_attend - t0);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j >= j_lim) break;
+            const uint4 ku = s_k[j][lane];
+            const float2 k0 = __half22float2(*reinterpret_cast<const half2 *>(&ku.x));
+            const float2 k1 = __half22float2(*reinterpret_cast<const half2 *>(&ku.y));
+            const float2 k2 = __half22float2(*reinterpret_cast<const half2 *>(&ku.z));
+            const float2 k3 = __half22float2(*reinterpret_cast<const half2 *>(&ku.w));
+            float dot = q0.x*k0.x + q0.y*k0.y + q0.z*k1.x + q0.w*k1.y +
+                        q1.x*k2.x + q1.y*k2.y + q1.z*k3.x + q1.w*k3.y;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+
+            const float m_new = fmaxf(m, dot);
+            const float alpha = expf(m - m_new);
+            const float p = expf(dot - m_new);
+            l = l * alpha + p;
+
+            const uint4 vu = s_v[j][lane];
+            const float2 v0 = __half22float2(*reinterpret_cast<const half2 *>(&vu.x));
+            const float2 v1 = __half22float2(*reinterpret_cast<const half2 *>(&vu.y));
+            const float2 v2 = __half22float2(*reinterpret_cast<const half2 *>(&vu.z));
+            const float2 v3 = __half22float2(*reinterpret_cast<const half2 *>(&vu.w));
+            a0 = a0 * alpha + p * v0.x; a1 = a1 * alpha + p * v0.y;
+            a2 = a2 * alpha + p * v1.x; a3 = a3 * alpha + p * v1.y;
+            a4 = a4 * alpha + p * v2.x; a5 = a5 * alpha + p * v2.y;
+            a6 = a6 * alpha + p * v3.x; a7 = a7 * alpha + p * v3.y;
+            m = m_new;
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = 1.0f / (l + 1e-30f);
+    float * op = out_batch + (size_t) b * (8 * 256) + (size_t) warp * 256 + lane * 8;
+    *reinterpret_cast<float4 *>(op + 0) = make_float4(a0 * inv_l, a1 * inv_l, a2 * inv_l, a3 * inv_l);
+    *reinterpret_cast<float4 *>(op + 4) = make_float4(a4 * inv_l, a5 * inv_l, a6 * inv_l, a7 * inv_l);
+}
+
 __global__ void k_nope_mqa_prefill_dense(
         const float * __restrict__ dsa_proj_batch,
         const half * __restrict__ k_cache,
@@ -2278,6 +2353,87 @@ __global__ void k_indexer_exact_fallback_scores(
     if (lane == 0) scores_batch[(size_t) b * max_kv + t] = total;
 }
 
+// Shared-KV 8-head MQA prefill (sparse top-k): 1 block per query token b, 8 warps = 8 Q heads.
+// Reads top_pos, k_cache, v_cache ONCE across all 8 Q heads -> 8x less HBM traffic!
+__global__ void __launch_bounds__(256, 4) k_nope_mqa_prefill_sparse_sharedkv(
+        const float * __restrict__ dsa_proj_batch,
+        const half * __restrict__ k_cache,
+        const half * __restrict__ v_cache,
+        const int32_t * __restrict__ topk_batch,
+        float * __restrict__ out_batch,
+        int pos0, int B, int d_head, int q_stride, int top_k) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int n_kv = pos0 + b + 1;
+    const bool use_topk = (n_kv > top_k);
+    const int n_attend = use_topk ? top_k : n_kv;
+    const int32_t * top_pos = use_topk ? (topk_batch + (size_t) b * top_k) : nullptr;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float scale = rsqrtf((float) d_head);
+
+    const float * qp = dsa_proj_batch + (size_t) b * q_stride + (size_t) warp * 256;
+    float4 q0 = __ldg((const float4 *)(qp + lane * 8));
+    float4 q1 = __ldg((const float4 *)(qp + lane * 8 + 4));
+    q0.x *= scale; q0.y *= scale; q0.z *= scale; q0.w *= scale;
+    q1.x *= scale; q1.y *= scale; q1.z *= scale; q1.w *= scale;
+
+    float m_i = -1e38f, l_i = 0.0f;
+    float o0 = 0, o1 = 0, o2 = 0, o3 = 0, o4 = 0, o5 = 0, o6 = 0, o7 = 0;
+
+    __shared__ uint4 s_k[8][32];
+    __shared__ uint4 s_v[8][32];
+
+    for (int idx0 = 0; idx0 < n_attend; idx0 += 8) {
+        const int idx_load = idx0 + warp;
+        if (idx_load < n_attend) {
+            const int pos = use_topk ? __ldg(top_pos + idx_load) : idx_load;
+            s_k[warp][lane] = __ldg((const uint4 *)(k_cache + (size_t) pos * 256 + lane * 8));
+            s_v[warp][lane] = __ldg((const uint4 *)(v_cache + (size_t) pos * 256 + lane * 8));
+        }
+        __syncthreads();
+
+        const int j_lim = min(8, n_attend - idx0);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j >= j_lim) break;
+            const uint4 ku = s_k[j][lane];
+            const float2 k0 = __half22float2(*reinterpret_cast<const half2 *>(&ku.x));
+            const float2 k1 = __half22float2(*reinterpret_cast<const half2 *>(&ku.y));
+            const float2 k2 = __half22float2(*reinterpret_cast<const half2 *>(&ku.z));
+            const float2 k3 = __half22float2(*reinterpret_cast<const half2 *>(&ku.w));
+            float dot = q0.x*k0.x + q0.y*k0.y + q0.z*k1.x + q0.w*k1.y +
+                        q1.x*k2.x + q1.y*k2.y + q1.z*k3.x + q1.w*k3.y;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+
+            const float m_new = fmaxf(m_i, dot);
+            const float alpha = (m_i > -1e30f) ? expf(m_i - m_new) : 0.0f;
+            const float p_val = expf(dot - m_new);
+            l_i = l_i * alpha + p_val;
+            m_i = m_new;
+
+            const uint4 vu = s_v[j][lane];
+            const float2 v0 = __half22float2(*reinterpret_cast<const half2 *>(&vu.x));
+            const float2 v1 = __half22float2(*reinterpret_cast<const half2 *>(&vu.y));
+            const float2 v2 = __half22float2(*reinterpret_cast<const half2 *>(&vu.z));
+            const float2 v3 = __half22float2(*reinterpret_cast<const half2 *>(&vu.w));
+            o0 = o0 * alpha + p_val * v0.x; o1 = o1 * alpha + p_val * v0.y;
+            o2 = o2 * alpha + p_val * v1.x; o3 = o3 * alpha + p_val * v1.y;
+            o4 = o4 * alpha + p_val * v2.x; o5 = o5 * alpha + p_val * v2.y;
+            o6 = o6 * alpha + p_val * v3.x; o7 = o7 * alpha + p_val * v3.y;
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    float * op = out_batch + (size_t) b * (8 * 256) + (size_t) warp * 256 + lane * 8;
+    *reinterpret_cast<float4 *>(op + 0) = make_float4(o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
+    *reinterpret_cast<float4 *>(op + 4) = make_float4(o4 * inv_l, o5 * inv_l, o6 * inv_l, o7 * inv_l);
+}
+
 __global__ void k_nope_mqa_prefill_sparse(
         const float * __restrict__ dsa_proj_batch,
         const half * __restrict__ k_cache,
@@ -2507,8 +2663,13 @@ void launch_nope_mqa_prefill_dense(
         const float * dsa_proj_batch, const half * k_cache, const half * v_cache,
         float * out_batch, int pos0, int B, int n_head_local, int d_head, cudaStream_t stream) {
     (void) d_head;
-    k_nope_mqa_prefill_dense<<<dim3(n_head_local, B), 256, 0, stream>>>(
-        dsa_proj_batch, k_cache, v_cache, out_batch, pos0, B, n_head_local);
+    if (n_head_local == 8 && B >= 32) {
+        k_nope_mqa_prefill_dense_sharedkv<<<dim3(B), 256, 0, stream>>>(
+            dsa_proj_batch, k_cache, v_cache, out_batch, pos0, B);
+    } else {
+        k_nope_mqa_prefill_dense<<<dim3(n_head_local, B), 256, 0, stream>>>(
+            dsa_proj_batch, k_cache, v_cache, out_batch, pos0, B, n_head_local);
+    }
 }
 
 namespace {
@@ -2676,8 +2837,13 @@ void launch_nope_mqa_prefill_sparse(
         const float * dsa_proj_batch, const half * k_cache, const half * v_cache,
         const int32_t * topk_batch, float * out_batch,
         int pos0, int B, int n_head_local, int d_head, int q_stride, int top_k, cudaStream_t stream) {
-    k_nope_mqa_prefill_sparse<<<dim3(n_head_local, B), 256, 0, stream>>>(
-        dsa_proj_batch, k_cache, v_cache, topk_batch, out_batch, pos0, B, n_head_local, d_head, q_stride, top_k);
+    if (n_head_local == 8 && d_head == 256 && B >= 32) {
+        k_nope_mqa_prefill_sparse_sharedkv<<<dim3(B), 256, 0, stream>>>(
+            dsa_proj_batch, k_cache, v_cache, topk_batch, out_batch, pos0, B, d_head, q_stride, top_k);
+    } else {
+        k_nope_mqa_prefill_sparse<<<dim3(n_head_local, B), 256, 0, stream>>>(
+            dsa_proj_batch, k_cache, v_cache, topk_batch, out_batch, pos0, B, n_head_local, d_head, q_stride, top_k);
+    }
 }
 
 void launch_dsa_prefill_sparse(
