@@ -226,9 +226,16 @@ struct CardContext {
     // Phase 3A: Batched Tensor-Core prefill handle & scratch (chunk <= 256, ~115 MB/card)
     static constexpr int PF_MAX_B = 2048;
     cublasHandle_t cublas = nullptr;
+    cudaStream_t stream_pf_moe = nullptr; // low-priority side stream for prefill Attn/AR||MoE overlap
+    cublasHandle_t cublas_pf_moe = nullptr;
+    cudaEvent_t ev_pf_moe_start = nullptr;
+    cudaEvent_t ev_pf_moe_done = nullptr;
     int32_t * d_pf_tokens = nullptr;      // [256]
     half * d_pf_w_f16 = nullptr;          // [9264 * 3072] (~57 MB reusable)
     half * d_pf_x_f16 = nullptr;          // [256 * 6144]
+    half * d_pf_w_f16_moe = nullptr;      // [768 * 3072] (~4.7 MB for side-stream moe_lat_down)
+    half * d_pf_x_f16_moe = nullptr;      // [PF_MAX_B * 3072] (~12.6 MB for side-stream shortcut)
+    float * d_pf_ar_attn = nullptr;       // [PF_MAX_B * 3072] (~25.2 MB dedicated attn AR buf)
     float * d_pf_streams = nullptr;       // [256 * 3 * 3072]
     float * d_pf_cur = nullptr;           // [256 * 3072]
     float * d_pf_shortcut = nullptr;      // [256 * 3072]
@@ -343,6 +350,10 @@ struct CardContext {
         if (graph_v4_sparse)           { cudaGraphDestroy(graph_v4_sparse);               graph_v4_sparse = nullptr; }
         for (void * p : allocs) cudaFree(p);
         allocs.clear();
+        if (cublas_pf_moe) { cublasDestroy(cublas_pf_moe); cublas_pf_moe = nullptr; }
+        if (ev_pf_moe_start) { cudaEventDestroy(ev_pf_moe_start); ev_pf_moe_start = nullptr; }
+        if (ev_pf_moe_done) { cudaEventDestroy(ev_pf_moe_done); ev_pf_moe_done = nullptr; }
+        if (stream_pf_moe) { cudaStreamDestroy(stream_pf_moe); stream_pf_moe = nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
@@ -1884,9 +1895,22 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         cublasCreate(&cc.cublas);
         cublasSetStream(cc.cublas, cc.stream);
         cublasSetMathMode(cc.cublas, CUBLAS_TENSOR_OP_MATH);
+        {
+            int prio_lo = 0, prio_hi = 0;
+            cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+            cudaStreamCreateWithPriority(&cc.stream_pf_moe, cudaStreamNonBlocking, prio_lo);
+            cudaEventCreateWithFlags(&cc.ev_pf_moe_start, cudaEventDisableTiming);
+            cudaEventCreateWithFlags(&cc.ev_pf_moe_done, cudaEventDisableTiming);
+            cublasCreate(&cc.cublas_pf_moe);
+            cublasSetStream(cc.cublas_pf_moe, cc.stream_pf_moe);
+            cublasSetMathMode(cc.cublas_pf_moe, CUBLAS_TENSOR_OP_MATH);
+        }
         cc.d_pf_tokens     = cc.alloc<int32_t>(CardContext::PF_MAX_B);
         cc.d_pf_w_f16      = cc.alloc<half>((size_t) 9264 * D);
         cc.d_pf_x_f16      = cc.alloc<half>((size_t) CardContext::PF_MAX_B * 6144);
+        cc.d_pf_w_f16_moe  = cc.alloc<half>((size_t) c.moe_latent_size * D);
+        cc.d_pf_x_f16_moe  = cc.alloc<half>((size_t) CardContext::PF_MAX_B * D);
+        cc.d_pf_ar_attn    = cc.alloc<float>((size_t) CardContext::PF_MAX_B * D);
         cc.d_pf_streams    = cc.alloc<float>((size_t) CardContext::PF_MAX_B * 3 * D);
         cc.d_pf_cur        = cc.alloc<float>((size_t) CardContext::PF_MAX_B * D);
         cc.d_pf_shortcut   = cc.alloc<float>((size_t) CardContext::PF_MAX_B * D);
@@ -2228,6 +2252,11 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
             const bool is_gdp = (kind != LayerKind::DSA_MOE);
             const bool is_moe = (kind == LayerKind::DSA_MOE || kind == LayerKind::GDP_MOE);
 
+            static const bool use_pf_overlap = !(std::getenv("NEMOCHONK_PF_OVERLAP") && std::strcmp(std::getenv("NEMOCHONK_PF_OVERLAP"), "0") == 0);
+            static const bool use_wmma_moe   = !(std::getenv("NEMOCHONK_MOE_WMMA")   && std::strcmp(std::getenv("NEMOCHONK_MOE_WMMA"),   "0") == 0);
+            static const bool use_mma_moe    = !(std::getenv("NEMOCHONK_MOE_MMA")    && std::strcmp(std::getenv("NEMOCHONK_MOE_MMA"),    "0") == 0);
+            const bool do_pf_overlap = use_pf_overlap && is_moe;
+
             for (int r = 0; r < 2; ++r) {
                 auto & cc = impl_->cards[r];
                 const auto & lw = cc.layers[il];
@@ -2237,6 +2266,44 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                 launch_hc_read_rmsnorm_batch(cc.d_pf_streams, lw.hc_attn_read, lw.attn_norm, cc.d_pf_cur, B, D, c.rms_eps, cc.stream);
                 if (is_moe) {
                     launch_hc_read_rmsnorm_batch(cc.d_pf_streams, lw.hc_moe_read, lw.ffn_pre_exp_norm, cc.d_pf_shortcut, B, D, c.rms_eps, cc.stream);
+                    if (do_pf_overlap) {
+                        // Routed MoE depends ONLY on d_pf_shortcut (pre-attention residual): run concurrently with
+                        // GDP/DSA attention, Attn P2P all-reduce, and shared expert on low-priority stream_pf_moe!
+                        cudaEventRecord(cc.ev_pf_moe_start, cc.stream);
+                        cudaStreamWaitEvent(cc.stream_pf_moe, cc.ev_pf_moe_start, 0);
+                        impl_->gemm_f16_tc_ex(cc.cublas_pf_moe, cc.d_pf_x_f16_moe, cc.stream_pf_moe,
+                                              lw.moe_gate_inp_f16, cc.d_pf_shortcut, cc.d_pf_moe_logits, B, c.n_expert, D, true);
+                        launch_router_topk_batch(cc.d_pf_moe_logits, lw.moe_exp_bias, cc.d_pf_moe_ids, cc.d_pf_moe_w,
+                                                 B, c.n_expert, c.n_expert_used, c.expert_weights_scale, c.router_bias_on_logits, cc.stream_pf_moe);
+                        launch_moe_group_by_expert(cc.d_pf_moe_ids, cc.d_pf_moe_w, cc.d_pf_exp_off, cc.d_pf_sort_tok,
+                                                   cc.d_pf_sort_slot, cc.d_pf_sort_w, cc.d_pf_act_exps, cc.d_pf_n_act,
+                                                   B, c.n_expert_used, c.n_expert, cc.stream_pf_moe);
+                        // Reuse d_pf_x_f16_moe already converted from d_pf_shortcut (convert_x=false)!
+                        impl_->gemm_q8_tc_ex(cc.cublas_pf_moe, cc.d_pf_w_f16_moe, cc.d_pf_x_f16_moe, cc.stream_pf_moe,
+                                             lw.moe_lat_down, cc.d_pf_shortcut, cc.d_pf_moe_lat, B, D_lat, D, 0.0f, false);
+                        if (use_wmma_moe && B >= 32) {
+                            if (use_mma_moe) {
+                                launch_mxfp4_grouped_moe_prefill_mma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                                     cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                                     cc.d_pf_sort_w, cc.d_pf_moe_h_f16,
+                                                                     cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                                     B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream_pf_moe);
+                            } else {
+                                launch_mxfp4_grouped_moe_prefill_wmma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                                      cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                                      cc.d_pf_sort_w, cc.d_pf_moe_h_f16,
+                                                                      cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                                      B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream_pf_moe);
+                            }
+                        } else {
+                            launch_mxfp4_grouped_moe_prefill(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                             cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                             cc.d_pf_sort_w, cc.d_pf_act_exps, cc.d_pf_moe_qx, cc.d_pf_moe_qh,
+                                                             cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                             B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream_pf_moe);
+                        }
+                        cudaEventRecord(cc.ev_pf_moe_done, cc.stream_pf_moe);
+                    }
                 }
 
                 if (is_gdp) {
@@ -2244,7 +2311,7 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                     launch_gdp_prefill_f32(cc.d_pf_gdp_proj, ls.conv_state, lw.gdp_conv_w, cc.d_pf_mixed,
                                            lw.gdp_dt_b, lw.gdp_a, lw.gdp_norm, ls.ssm_state, cc.d_pf_gdp_out,
                                            B, 12, c.rms_eps, cc.stream);
-                    impl_->gemm_q8_tc(cc, lw.gdp_wo, cc.d_pf_gdp_out, cc.d_pf_ar_buf, B, D, 768);
+                    impl_->gemm_q8_tc(cc, lw.gdp_wo, cc.d_pf_gdp_out, cc.d_pf_ar_attn, B, D, 768);
                 } else {
                     impl_->gemm_q8_tc(cc, lw.mqa_w_qkvi, cc.d_pf_cur, cc.d_pf_dsa_proj, B, 2688, D);
                     // Extract idx_k_raw (stride 2688, offset 2560) -> batched strided layernorm into d_pf_idx_k [B, 128]
@@ -2270,7 +2337,7 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                                 cur_pos0, B, 8, 256, 2688,
                                 4, 128, c.indexer_top_k, impl_->max_ctx, cc.stream);
                         }
-                        impl_->gemm_q8_tc(cc, lw.mqa_wo, cc.d_pf_mqa_out, cc.d_pf_ar_buf, B, D, 2048);
+                        impl_->gemm_q8_tc(cc, lw.mqa_wo, cc.d_pf_mqa_out, cc.d_pf_ar_attn, B, D, 2048);
                     } else {
                         if (r == 0 && cur_pos0 + B > c.indexer_top_k) {
                             launch_layernorm_batch(cc.d_pf_cur, lw.idx_q_norm_w, lw.idx_q_norm_b, cc.d_pf_idx_q_in, B, D, c.ln_eps, cc.stream);
@@ -2314,16 +2381,16 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                     const auto & lw = cc.layers[il];
                     cudaSetDevice(cc.dev_id);
                     cudaStreamWaitEvent(cc.stream, kv.ev_kv_done, 0);
-                    impl_->gemm_q8_tc(cc, lw.mqa_wo, cc.d_pf_mqa_out, cc.d_pf_ar_buf, B, D, 2048);
+                    impl_->gemm_q8_tc(cc, lw.mqa_wo, cc.d_pf_mqa_out, cc.d_pf_ar_attn, B, D, 2048);
                 }
             }
 
-            impl_->allreduce_batch_f32(impl_->cards[0].d_pf_ar_buf, impl_->cards[1].d_pf_ar_buf, (int64_t) B * D);
+            impl_->allreduce_batch_f32(impl_->cards[0].d_pf_ar_attn, impl_->cards[1].d_pf_ar_attn, (int64_t) B * D);
             for (int r = 0; r < 2; ++r) {
                 auto & cc = impl_->cards[r];
                 const auto & lw = cc.layers[il];
                 cudaSetDevice(cc.dev_id);
-                launch_hc_write_batch(cc.d_pf_streams, lw.hc_attn_mix, lw.hc_attn_write, cc.d_pf_ar_buf, B, D, cc.stream);
+                launch_hc_write_batch(cc.d_pf_streams, lw.hc_attn_mix, lw.hc_attn_write, cc.d_pf_ar_attn, B, D, cc.stream);
             }
 
             if (kind == LayerKind::GDP_ONLY) continue;
@@ -2355,44 +2422,48 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
 
                     launch_hc_read_rmsnorm_batch(cc.d_pf_streams, lw.hc_ffn_read, lw.ffn_norm, cc.d_pf_cur, B, D, c.rms_eps, cc.stream);
 
-                    // 1. Batched FP16 TC Router + top-10 + counting-sort by expert
-                    impl_->gemm_f16_tc(cc, lw.moe_gate_inp_f16, cc.d_pf_shortcut, cc.d_pf_moe_logits, B, c.n_expert, D);
-                    launch_router_topk_batch(cc.d_pf_moe_logits, lw.moe_exp_bias, cc.d_pf_moe_ids, cc.d_pf_moe_w,
-                                             B, c.n_expert, c.n_expert_used, c.expert_weights_scale, c.router_bias_on_logits, cc.stream);
-                    launch_moe_group_by_expert(cc.d_pf_moe_ids, cc.d_pf_moe_w, cc.d_pf_exp_off, cc.d_pf_sort_tok,
-                                               cc.d_pf_sort_slot, cc.d_pf_sort_w, cc.d_pf_act_exps, cc.d_pf_n_act,
-                                               B, c.n_expert_used, c.n_expert, cc.stream);
+                    if (!do_pf_overlap) {
+                        // 1. Batched FP16 TC Router + top-10 + counting-sort by expert
+                        impl_->gemm_f16_tc(cc, lw.moe_gate_inp_f16, cc.d_pf_shortcut, cc.d_pf_moe_logits, B, c.n_expert, D);
+                        launch_router_topk_batch(cc.d_pf_moe_logits, lw.moe_exp_bias, cc.d_pf_moe_ids, cc.d_pf_moe_w,
+                                                 B, c.n_expert, c.n_expert_used, c.expert_weights_scale, c.router_bias_on_logits, cc.stream);
+                        launch_moe_group_by_expert(cc.d_pf_moe_ids, cc.d_pf_moe_w, cc.d_pf_exp_off, cc.d_pf_sort_tok,
+                                                   cc.d_pf_sort_slot, cc.d_pf_sort_w, cc.d_pf_act_exps, cc.d_pf_n_act,
+                                                   B, c.n_expert_used, c.n_expert, cc.stream);
 
-                    // 2. Batched latent_down + Deterministic Expert-grouped MXFP4 routed experts -> d_pf_ar_buf[0 .. B*768)
-                    impl_->gemm_q8_tc(cc, lw.moe_lat_down, cc.d_pf_shortcut, cc.d_pf_moe_lat, B, D_lat, D);
-                    static const bool use_wmma_moe = !(std::getenv("NEMOCHONK_MOE_WMMA") && std::strcmp(std::getenv("NEMOCHONK_MOE_WMMA"), "0") == 0);
-                    static const bool use_mma_moe  = !(std::getenv("NEMOCHONK_MOE_MMA")  && std::strcmp(std::getenv("NEMOCHONK_MOE_MMA"),  "0") == 0);
-                    if (use_wmma_moe && B >= 32) {
-                        if (use_mma_moe) {
-                            launch_mxfp4_grouped_moe_prefill_mma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
-                                                                 cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
-                                                                 cc.d_pf_sort_w, cc.d_pf_moe_h_f16,
-                                                                 cc.d_pf_moe_partials, cc.d_pf_ar_buf,
-                                                                 B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                        // 2. Batched latent_down (reuse d_pf_x_f16 from router!) + Expert-grouped MXFP4 routed experts
+                        impl_->gemm_q8_tc_ex(cc.cublas, cc.d_pf_w_f16, cc.d_pf_x_f16, cc.stream,
+                                             lw.moe_lat_down, cc.d_pf_shortcut, cc.d_pf_moe_lat, B, D_lat, D, 0.0f, false);
+                        if (use_wmma_moe && B >= 32) {
+                            if (use_mma_moe) {
+                                launch_mxfp4_grouped_moe_prefill_mma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                                     cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                                     cc.d_pf_sort_w, cc.d_pf_moe_h_f16,
+                                                                     cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                                     B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                            } else {
+                                launch_mxfp4_grouped_moe_prefill_wmma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                                      cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                                      cc.d_pf_sort_w, cc.d_pf_moe_h_f16,
+                                                                      cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                                      B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                            }
                         } else {
-                            launch_mxfp4_grouped_moe_prefill_wmma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
-                                                                  cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
-                                                                  cc.d_pf_sort_w, cc.d_pf_moe_h_f16,
-                                                                  cc.d_pf_moe_partials, cc.d_pf_ar_buf,
-                                                                  B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                            launch_mxfp4_grouped_moe_prefill(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                             cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                             cc.d_pf_sort_w, cc.d_pf_act_exps, cc.d_pf_moe_qx, cc.d_pf_moe_qh,
+                                                             cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                             B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
                         }
-                    } else {
-                        launch_mxfp4_grouped_moe_prefill(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
-                                                         cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
-                                                         cc.d_pf_sort_w, cc.d_pf_act_exps, cc.d_pf_moe_qx, cc.d_pf_moe_qh,
-                                                         cc.d_pf_moe_partials, cc.d_pf_ar_buf,
-                                                         B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
                     }
 
                     // 3. Batched TC shared expert -> d_pf_ar_buf[B*768 .. B*(768+3072))
                     impl_->gemm_q8_tc(cc, lw.moe_sh_up, cc.d_pf_cur, cc.d_pf_sh_hid, B, 2048, D);
                     launch_soft_relu_sqr_inplace(cc.d_pf_sh_hid, (int64_t) B * 2048, c.relu_clamp, cc.stream);
                     impl_->gemm_q8_tc(cc, lw.moe_sh_down, cc.d_pf_sh_hid, cc.d_pf_ar_buf + lat_elems, B, D, 2048);
+                    if (do_pf_overlap) {
+                        cudaStreamWaitEvent(cc.stream, cc.ev_pf_moe_done, 0);
+                    }
                 }
 
                 // Single fused batched P2P allreduce for BOTH routed latent_out[B,768] + shared[B,3072]!
