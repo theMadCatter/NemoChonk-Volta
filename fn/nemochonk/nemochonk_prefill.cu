@@ -2848,6 +2848,194 @@ __global__ void k_indexer_exact_fallback_scores(
     if (lane == 0) scores_batch[(size_t) b * max_kv + t] = total;
 }
 
+// =============================================================================
+// Volta (sm_70) FP16 Tensor Core Flash-Style MQA Prefill Attention (Dense + Sparse)
+// 1 CTA per query token b (4 warps = 128 threads), BK=32 KV tokens per tile:
+//   - Q[8, 256] zero-padded to [16, 256] in smem (loaded once)
+//   - S = Q @ K^T ([16, 256] x [256, 32]) on FP16 Tensor Cores (8 WMMAs/warp)
+//   - Warp-parallel online softmax across 32 keys (2 expf/thread!)
+//   - O = alpha*O + P @ V ([16, 32] x [32, 256]) on FP16 Tensor Cores (8 WMMAs/warp)
+// =============================================================================
+__device__ __forceinline__ float warp_max_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    return v;
+}
+
+template <bool SPARSE>
+__global__ void __launch_bounds__(128, 2) k_nope_mqa_prefill_flash_wmma(
+        const float * __restrict__ dsa_proj_batch,
+        const half * __restrict__ k_cache,
+        const half * __restrict__ v_cache,
+        const int32_t * __restrict__ topk_batch,
+        float * __restrict__ out_batch,
+        int pos0, int B, int q_stride, int top_k) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int n_kv = pos0 + b + 1;
+    const bool use_topk = SPARSE && (n_kv > top_k);
+    const int n_attend = use_topk ? top_k : n_kv;
+    const int32_t * top_pos = use_topk ? (topk_batch + (size_t) b * top_k) : nullptr;
+
+    constexpr int D = 256, D_PAD = 264, BK = 32, P_PAD = 40;
+    __shared__ half  s_Q[16][D_PAD];     //  8,448 B
+    __shared__ half  s_KV[BK][D_PAD];    // 16,896 B (reused for K then V)
+    __shared__ float s_O[8][D];          //  8,192 B (exact FP32 accumulator)
+    __shared__ float s_tmp[4][16][16];   //  4,096 B
+    __shared__ float s_S[8][BK];         //  1,024 B
+    __shared__ half  s_P[16][P_PAD];     //  1,280 B
+    __shared__ int32_t s_pos[BK];        //    128 B
+    __shared__ float s_m[8], s_l[8], s_alpha[8]; // 96 B  -> total = 40,160 B (< 48 KB)
+
+    const int tid  = threadIdx.x; // 128 threads = 4 warps
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float scale = rsqrtf((float) D);
+
+    // 1. Load Q[0..7][0..255] * scale into s_Q (FP16), zero rows 8..15, zero s_O, init s_m/s_l
+    const float * qp_base = dsa_proj_batch + (size_t) b * q_stride;
+    for (int idx = tid; idx < 8 * 64; idx += 128) { // 512 float4s -> 4/thread
+        const int h = idx >> 6;
+        const int d4 = (idx & 63) << 2;
+        const float4 qf = __ldg((const float4 *)(qp_base + (size_t) h * D + d4));
+        *reinterpret_cast<half2 *>(&s_Q[h][d4 + 0]) = __floats2half2_rn(qf.x * scale, qf.y * scale);
+        *reinterpret_cast<half2 *>(&s_Q[h][d4 + 2]) = __floats2half2_rn(qf.z * scale, qf.w * scale);
+        *reinterpret_cast<uint2 *>(&s_Q[h + 8][d4]) = make_uint2(0u, 0u);
+        *reinterpret_cast<float4 *>(&s_O[h][d4])    = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    if (tid < 8) { s_m[tid] = -1e38f; s_l[tid] = 0.0f; }
+    // Zero rows 8..15 of s_P once
+    for (int idx = tid; idx < 8 * 16; idx += 128) {
+        const int r = 8 + (idx >> 4);
+        const int c2 = (idx & 15) << 1;
+        *reinterpret_cast<uint32_t *>(&s_P[r][c2]) = 0u;
+    }
+    __syncthreads();
+
+    for (int idx0 = 0; idx0 < n_attend; idx0 += BK) {
+        const int tile_len = min(BK, n_attend - idx0);
+        if (tid < BK) {
+            s_pos[tid] = (tid < tile_len) ? (use_topk ? __ldg(top_pos + idx0 + tid) : (idx0 + tid)) : -1;
+        }
+        __syncthreads();
+
+        // 2. Load K[0..tile_len-1][0..255] into s_KV (32 * 32 = 1024 uint4s -> 8/thread)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int u_idx = tid + i * 128;
+            const int row = u_idx >> 5;
+            const int d8  = (u_idx & 31) << 3;
+            const int pos = s_pos[row];
+            *reinterpret_cast<uint4 *>(&s_KV[row][d8]) = (pos >= 0)
+                ? __ldg((const uint4 *)(k_cache + (size_t) pos * D + d8))
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        // 3. WMMA S = Q @ K^T ([16, 256] x [256, 32]):
+        //    warp 0: N=0..15,  K=0..127;   warp 1: N=0..15,  K=128..255
+        //    warp 2: N=16..31, K=0..127;   warp 3: N=16..31, K=128..255
+        {
+            const int n_off = (warp >> 1) * 16;
+            const int k_off = (warp & 1) * 128;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+            #pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_f;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b_f;
+                wmma::load_matrix_sync(a_f, &s_Q[0][k_off + kk], D_PAD);
+                wmma::load_matrix_sync(b_f, &s_KV[n_off][k_off + kk], D_PAD);
+                wmma::mma_sync(acc, a_f, b_f, acc);
+            }
+            wmma::store_matrix_sync(&s_tmp[warp][0][0], acc, 16, wmma::mem_row_major);
+        }
+        __syncthreads();
+
+        // 4. Reduce K-halves -> s_S[8][32] & Load V into s_KV simultaneously!
+        //    First reduce s_tmp[0]+s_tmp[1] -> s_S[:, 0..15] and s_tmp[2]+s_tmp[3] -> s_S[:, 16..31]
+        for (int idx = tid; idx < 8 * 32; idx += 128) {
+            const int h = idx >> 5;
+            const int col = idx & 31;
+            const int nb = col >> 4;
+            const int lc = col & 15;
+            s_S[h][col] = s_tmp[nb * 2][h][lc] + s_tmp[nb * 2 + 1][h][lc];
+        }
+        // Load V[0..tile_len-1][0..255] into s_KV
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int u_idx = tid + i * 128;
+            const int row = u_idx >> 5;
+            const int d8  = (u_idx & 31) << 3;
+            const int pos = s_pos[row];
+            *reinterpret_cast<uint4 *>(&s_KV[row][d8]) = (pos >= 0)
+                ? __ldg((const uint4 *)(v_cache + (size_t) pos * D + d8))
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        // 5. Warp-parallel online softmax: each warp handles 2 heads (h = warp*2 + r), 32 lanes = 32 keys
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int h = warp * 2 + r;
+            const float val = (lane < tile_len) ? s_S[h][lane] : -1e38f;
+            const float rmax = warp_max_f32(val);
+            const float m_old = s_m[h];
+            const float m_new = fmaxf(m_old, rmax);
+            const float p = (lane < tile_len) ? expf(val - m_new) : 0.0f;
+            const float l_tile = warp_sum(p);
+            s_P[h][lane] = __float2half(p);
+            if (lane == 0) {
+                const float alpha = (m_old > -1e30f) ? expf(m_old - m_new) : 0.0f;
+                s_alpha[h] = alpha;
+                s_l[h] = s_l[h] * alpha + l_tile;
+                s_m[h] = m_new;
+            }
+        }
+        __syncthreads();
+
+        // 6. WMMA O = alpha * O + P @ V ([16, 32] x [32, 256]):
+        //    Each warp handles 64 output cols = 4 tiles of 16x16!
+        #pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int d_off = warp * 64 + sub * 16;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+            #pragma unroll
+            for (int kk = 0; kk < BK; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_f;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> b_f;
+                wmma::load_matrix_sync(a_f, &s_P[0][kk], P_PAD);
+                wmma::load_matrix_sync(b_f, &s_KV[kk][d_off], D_PAD);
+                wmma::mma_sync(acc, a_f, b_f, acc);
+            }
+            wmma::store_matrix_sync(&s_tmp[warp][0][0], acc, 16, wmma::mem_row_major);
+            __syncwarp();
+            // Accumulate rows 0..7 (128 floats -> 4 per lane)
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int idx = lane + g * 32;
+                const int h = idx >> 4;
+                const int c = idx & 15;
+                s_O[h][d_off + c] = fmaf(s_alpha[h], s_O[h][d_off + c], s_tmp[warp][h][c]);
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+
+    // 7. Normalize and write out_batch[b, h, 0..255]
+    float * out_b = out_batch + (size_t) b * (8 * D);
+    for (int idx = tid; idx < 8 * 64; idx += 128) {
+        const int h = idx >> 6;
+        const int d4 = (idx & 63) << 2;
+        const float inv_l = (s_l[h] > 0.0f) ? (1.0f / s_l[h]) : 0.0f;
+        const float4 ov = *reinterpret_cast<const float4 *>(&s_O[h][d4]);
+        *reinterpret_cast<float4 *>(out_b + (size_t) h * D + d4) =
+            make_float4(ov.x * inv_l, ov.y * inv_l, ov.z * inv_l, ov.w * inv_l);
+    }
+}
+
 // Shared-KV 8-head MQA prefill (sparse top-k): 1 block per query token b, 8 warps = 8 Q heads.
 // Reads top_pos, k_cache, v_cache ONCE across all 8 Q heads -> 8x less HBM traffic!
 __global__ void __launch_bounds__(256, 4) k_nope_mqa_prefill_sparse_sharedkv(
@@ -3176,7 +3364,11 @@ void launch_nope_mqa_prefill_dense(
         const float * dsa_proj_batch, const half * k_cache, const half * v_cache,
         float * out_batch, int pos0, int B, int n_head_local, int d_head, cudaStream_t stream) {
     (void) d_head;
-    if (n_head_local == 8 && B >= 32) {
+    static const bool use_mqa_wmma = !(std::getenv("NEMOCHONK_MQA_WMMA") && std::getenv("NEMOCHONK_MQA_WMMA")[0] == '0');
+    if (use_mqa_wmma && n_head_local == 8 && B >= 32) {
+        k_nope_mqa_prefill_flash_wmma<false><<<dim3(B), 128, 0, stream>>>(
+            dsa_proj_batch, k_cache, v_cache, nullptr, out_batch, pos0, B, 2688, 0);
+    } else if (n_head_local == 8 && B >= 32) {
         k_nope_mqa_prefill_dense_sharedkv<<<dim3(B), 256, 0, stream>>>(
             dsa_proj_batch, k_cache, v_cache, out_batch, pos0, B);
     } else {
@@ -3350,7 +3542,11 @@ void launch_nope_mqa_prefill_sparse(
         const float * dsa_proj_batch, const half * k_cache, const half * v_cache,
         const int32_t * topk_batch, float * out_batch,
         int pos0, int B, int n_head_local, int d_head, int q_stride, int top_k, cudaStream_t stream) {
-    if (n_head_local == 8 && d_head == 256 && B >= 32) {
+    static const bool use_mqa_wmma = !(std::getenv("NEMOCHONK_MQA_WMMA") && std::getenv("NEMOCHONK_MQA_WMMA")[0] == '0');
+    if (use_mqa_wmma && n_head_local == 8 && d_head == 256 && B >= 32) {
+        k_nope_mqa_prefill_flash_wmma<true><<<dim3(B), 128, 0, stream>>>(
+            dsa_proj_batch, k_cache, v_cache, topk_batch, out_batch, pos0, B, q_stride, top_k);
+    } else if (n_head_local == 8 && d_head == 256 && B >= 32) {
         k_nope_mqa_prefill_sparse_sharedkv<<<dim3(B), 256, 0, stream>>>(
             dsa_proj_batch, k_cache, v_cache, topk_batch, out_batch, pos0, B, d_head, q_stride, top_k);
     } else {
