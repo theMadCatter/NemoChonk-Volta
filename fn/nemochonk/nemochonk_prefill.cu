@@ -3512,6 +3512,31 @@ __global__ void k_vec_add_f32(float * __restrict__ a, const float * __restrict__
     if (i < n) a[i] += b[i];
 }
 
+__global__ void k_vec_add_f32_vec4(float * __restrict__ a, const float * __restrict__ b, int64_t n4) {
+    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 va = reinterpret_cast<const float4 *>(a)[i];
+    float4 vb = __ldg(reinterpret_cast<const float4 *>(b) + i);
+    va.x += vb.x; va.y += vb.y; va.z += vb.z; va.w += vb.w;
+    reinterpret_cast<float4 *>(a)[i] = va;
+}
+
+__global__ void k_vec_add_f16_to_f32(float * __restrict__ a, const half * __restrict__ b, int64_t n) {
+    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] += __half2float(b[i]);
+}
+
+__global__ void k_vec_add_f16_to_f32_vec4(float * __restrict__ a, const half * __restrict__ b, int64_t n4) {
+    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 va = reinterpret_cast<const float4 *>(a)[i];
+    uint2 hb = __ldg(reinterpret_cast<const uint2 *>(b) + i);
+    float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&hb.x));
+    float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&hb.y));
+    va.x += f0.x; va.y += f0.y; va.z += f1.x; va.w += f1.y;
+    reinterpret_cast<float4 *>(a)[i] = va;
+}
+
 } // namespace
 
 // ---------------- Host Launchers ----------------
@@ -3926,6 +3951,35 @@ void launch_p2p_allreduce_batch_f32(
     k_vec_add_f32<<<(int)((n_floats + 255) / 256), 256, 0, stream>>>(local_buf, own_staging, n_floats);
     // 4. Barrier epoch+1 before next call reuses staging buffer!
     k_p2p_signal_and_wait<<<1, 32, 0, stream>>>(peer_flag, own_flag, epoch + 1);
+}
+
+void launch_p2p_allreduce_batch_f32_db(
+        float * local_buf, float * peer_staging, float * own_staging,
+        uint32_t * peer_flag, uint32_t * own_flag, uint32_t epoch,
+        int64_t n_floats, cudaStream_t stream) {
+    cudaMemcpyAsync(peer_staging, local_buf, (size_t) n_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    k_p2p_signal_and_wait<<<1, 32, 0, stream>>>(peer_flag, own_flag, epoch);
+    if ((n_floats & 3) == 0 && (((uintptr_t) local_buf | (uintptr_t) own_staging) & 15) == 0) {
+        const int64_t n4 = n_floats >> 2;
+        k_vec_add_f32_vec4<<<(int)((n4 + 255) / 256), 256, 0, stream>>>(local_buf, own_staging, n4);
+    } else {
+        k_vec_add_f32<<<(int)((n_floats + 255) / 256), 256, 0, stream>>>(local_buf, own_staging, n_floats);
+    }
+}
+
+void launch_p2p_allreduce_batch_f16_db(
+        float * local_buf, half * own_send_f16, half * peer_staging_f16, half * own_staging_f16,
+        uint32_t * peer_flag, uint32_t * own_flag, uint32_t epoch,
+        int64_t n_floats, cudaStream_t stream) {
+    launch_f32_to_f16_batch(local_buf, own_send_f16, n_floats, stream);
+    cudaMemcpyAsync(peer_staging_f16, own_send_f16, (size_t) n_floats * sizeof(half), cudaMemcpyDeviceToDevice, stream);
+    k_p2p_signal_and_wait<<<1, 32, 0, stream>>>(peer_flag, own_flag, epoch);
+    if ((n_floats & 3) == 0 && (((uintptr_t) local_buf | (uintptr_t) own_staging_f16) & 15) == 0) {
+        const int64_t n4 = n_floats >> 2;
+        k_vec_add_f16_to_f32_vec4<<<(int)((n4 + 255) / 256), 256, 0, stream>>>(local_buf, own_staging_f16, n4);
+    } else {
+        k_vec_add_f16_to_f32<<<(int)((n_floats + 255) / 256), 256, 0, stream>>>(local_buf, own_staging_f16, n_floats);
+    }
 }
 
 // ---- GPU 0 boost keep-alive kernel -----------------------------------------------------------------------

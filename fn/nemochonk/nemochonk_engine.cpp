@@ -267,7 +267,9 @@ struct CardContext {
     int32_t * d_pf_act_exps = nullptr;    // [512]
     int32_t * d_pf_n_act = nullptr;       // [1]
     float * d_pf_sh_hid = nullptr;        // [256 * 2048]
-    float * d_pf_p2p_stage = nullptr;     // [256 * 3840]
+    float * d_pf_p2p_stage = nullptr;     // [PF_MAX_B * 3840] slot 0
+    float * d_pf_p2p_stage2 = nullptr;    // [PF_MAX_B * 3840] slot 1 (double-buffered P2P)
+    half  * d_pf_p2p_send_f16 = nullptr;  // [PF_MAX_B * 3840] FP16 pack buffer for P2P
     uint32_t * d_pf_p2p_flag = nullptr;   // [1]
 
     // Phase 3B: MTP draft head (blk.40) + B=4 Verify buffers & CUDA Graphs
@@ -848,14 +850,40 @@ struct NemochonkEngine::Impl {
 
     void allreduce_batch_f32(float * d0, float * d1, int64_t N) {
         if (use_p2p) {
-            pf_epoch += 2;
-            uint32_t ep = pf_epoch - 1;
-            cudaSetDevice(cards[0].dev_id);
-            launch_p2p_allreduce_batch_f32(d0, cards[1].d_pf_p2p_stage, cards[0].d_pf_p2p_stage,
-                                           cards[1].d_pf_p2p_flag, cards[0].d_pf_p2p_flag, ep, N, cards[0].stream);
-            cudaSetDevice(cards[1].dev_id);
-            launch_p2p_allreduce_batch_f32(d1, cards[0].d_pf_p2p_stage, cards[1].d_pf_p2p_stage,
-                                           cards[0].d_pf_p2p_flag, cards[1].d_pf_p2p_flag, ep, N, cards[1].stream);
+            static const bool use_ar_fp16 = !(std::getenv("NEMOCHONK_PF_AR_FP16") && std::strcmp(std::getenv("NEMOCHONK_PF_AR_FP16"), "0") == 0);
+            static const bool use_ar_db   = !(std::getenv("NEMOCHONK_PF_AR_DB")   && std::strcmp(std::getenv("NEMOCHONK_PF_AR_DB"),   "0") == 0);
+            if (use_ar_db) {
+                const int slot = (int)(pf_epoch & 1u);
+                const uint32_t ep = ++pf_epoch;
+                float * st0 = slot ? cards[0].d_pf_p2p_stage2 : cards[0].d_pf_p2p_stage;
+                float * st1 = slot ? cards[1].d_pf_p2p_stage2 : cards[1].d_pf_p2p_stage;
+                if (use_ar_fp16) {
+                    cudaSetDevice(cards[0].dev_id);
+                    launch_p2p_allreduce_batch_f16_db(d0, cards[0].d_pf_p2p_send_f16,
+                                                      reinterpret_cast<half *>(st1), reinterpret_cast<half *>(st0),
+                                                      cards[1].d_pf_p2p_flag, cards[0].d_pf_p2p_flag, ep, N, cards[0].stream);
+                    cudaSetDevice(cards[1].dev_id);
+                    launch_p2p_allreduce_batch_f16_db(d1, cards[1].d_pf_p2p_send_f16,
+                                                      reinterpret_cast<half *>(st0), reinterpret_cast<half *>(st1),
+                                                      cards[0].d_pf_p2p_flag, cards[1].d_pf_p2p_flag, ep, N, cards[1].stream);
+                } else {
+                    cudaSetDevice(cards[0].dev_id);
+                    launch_p2p_allreduce_batch_f32_db(d0, st1, st0,
+                                                      cards[1].d_pf_p2p_flag, cards[0].d_pf_p2p_flag, ep, N, cards[0].stream);
+                    cudaSetDevice(cards[1].dev_id);
+                    launch_p2p_allreduce_batch_f32_db(d1, st0, st1,
+                                                      cards[0].d_pf_p2p_flag, cards[1].d_pf_p2p_flag, ep, N, cards[1].stream);
+                }
+            } else {
+                pf_epoch += 2;
+                uint32_t ep = pf_epoch - 1;
+                cudaSetDevice(cards[0].dev_id);
+                launch_p2p_allreduce_batch_f32(d0, cards[1].d_pf_p2p_stage, cards[0].d_pf_p2p_stage,
+                                               cards[1].d_pf_p2p_flag, cards[0].d_pf_p2p_flag, ep, N, cards[0].stream);
+                cudaSetDevice(cards[1].dev_id);
+                launch_p2p_allreduce_batch_f32(d1, cards[0].d_pf_p2p_stage, cards[1].d_pf_p2p_stage,
+                                               cards[0].d_pf_p2p_flag, cards[1].d_pf_p2p_flag, ep, N, cards[1].stream);
+            }
         } else {
             h_buf0.resize((size_t) N);
             h_buf1.resize((size_t) N);
@@ -1945,8 +1973,10 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         cc.d_pf_act_exps   = cc.alloc<int32_t>(c.n_expert);
         cc.d_pf_n_act      = cc.alloc<int32_t>(1);
         cc.d_pf_sh_hid     = cc.alloc<float>((size_t) CardContext::PF_MAX_B * 2048);
-        cc.d_pf_p2p_stage  = cc.alloc<float>((size_t) CardContext::PF_MAX_B * (c.moe_latent_size + D));
-        cc.d_pf_p2p_flag   = cc.alloc<uint32_t>(1);
+        cc.d_pf_p2p_stage    = cc.alloc<float>((size_t) CardContext::PF_MAX_B * (c.moe_latent_size + D));
+        cc.d_pf_p2p_stage2   = cc.alloc<float>((size_t) CardContext::PF_MAX_B * (c.moe_latent_size + D));
+        cc.d_pf_p2p_send_f16 = cc.alloc<half>((size_t) CardContext::PF_MAX_B * (c.moe_latent_size + D));
+        cc.d_pf_p2p_flag     = cc.alloc<uint32_t>(1);
         cudaMemsetAsync(cc.d_pf_p2p_flag, 0, sizeof(uint32_t), cc.stream);
 
 
