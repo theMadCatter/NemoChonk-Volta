@@ -22,3 +22,31 @@ Per card (TP=2), each context token allocates:
 - **Decode indexer scores (`d_idx_scores`)**: `4 B/tok`
 - **Prefill indexer scores (`d_pf_idx_scores`, `PF_MAX_B = 512`)**: `512 * 4 B = 2,048 B/tok` (2.00 KiB/tok)
 - **Total**: **`13,572 B/tok` (`13.254 KiB/tok`)** per card -> `1.66 GiB` @ 128K, `3.31 GiB` @ 256K, **`13.25 GiB` @ 1M** (`11.25 GiB` KV/idx_K + `2.00 GiB` prefill scratch).
+
+## Part C: Long-Context Results After the 2026-12-19 Performance Work
+
+Parity tool, `--mtp --draft-k 3 --bench-longctx N`, `max_ctx = N + 2048`. TP=2 on physical GPUs 1-2; the 3-GPU runs put the KV and indexer caches on physical GPU 0 (`CUDA_VISIBLE_DEVICES=1,2,0 --kv-gpu 2`). "Near start" is the default needle placement.
+
+| Prompt tokens | Setup | Prefill | MTP decode (`tg128`) | Acceptance | Peak free VRAM per compute card | Needle |
+| ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 65,536 | 2 GPUs | 2,104 tok/s | 107.5 tok/s | 45% | 3.26 GiB | found, near start |
+| 131,072 | 2 GPUs | 1,937 tok/s | 111.8 tok/s | 53% | 2.53 GiB | found, near start |
+| 200,000 | 2 GPUs | 1,790 tok/s | 104.1 tok/s | 51% | 1.75 GiB | found, near start |
+| 262,144 | 2 GPUs | 1,677 tok/s | 97.3 tok/s | 50% | 1.06 GiB | found, near start |
+| 262,144 | 2 GPUs | 1,679 tok/s | 97.4 tok/s | 50% | 1.06 GiB | found, 50% depth |
+| 262,144 | 2 GPUs | 1,681 tok/s | 92.2 tok/s | 46% | 1.06 GiB | found, 90% depth |
+| 320,000 | 2 GPUs | 1,585 tok/s | 99.3 tok/s | 56% | 0.41 GiB | found, near start |
+| 352,000 | 2 GPUs | 1,538 tok/s | 101.3 tok/s | 59% | 0.05 GiB | found, near start |
+| 368,000 | 2 GPUs | does not fit | | | 0 | |
+| 131,072 | 3 GPUs, `--kv-gpu` | 2,039 tok/s | 90.8 tok/s | 46% | 4.06 GiB | found, near start |
+| 524,288 | 3 GPUs, `--kv-gpu` | 1,630 tok/s | 94.4 tok/s | 73% | 4.06 GiB | found, near start |
+| 1,000,000 | 3 GPUs, `--kv-gpu` | 1,321 tok/s | 72.5 tok/s | 71% | 4.06 GiB | found, near start |
+| 1,000,000 | 3 GPUs, `--kv-gpu` | 1,321 tok/s | 74.4 tok/s | 73% | 4.06 GiB | found, 50% depth |
+| 1,000,000 | 3 GPUs, `--kv-gpu` | 1,320 tok/s | 60.6 tok/s | 54% | 4.06 GiB | found, 90% depth |
+
+Needle depth is set with `NEMOCHONK_NEEDLE_DEPTH=<percent>` (parity tool only).
+
+The 2-GPU limit is VRAM: at 352K only about 0.05 GiB per card is free at peak. Before this change, a
+`max_ctx` that did not fit (368K on 2 GPUs) loaded anyway, because failed `cudaMalloc` calls were not
+checked, and the run produced `<unk>` output. Loading now fails with an out-of-memory error that names
+`max_ctx`, and the long-context benchmark refuses a prompt that does not fit in `max_ctx`.

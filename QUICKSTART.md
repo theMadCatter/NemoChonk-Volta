@@ -12,7 +12,8 @@ model tensor-parallel across **2x NVIDIA Tesla V100 32 GB**.
 - **GPUs:** 2x NVIDIA Volta, compute capability 7.0 (sm_70), 32 GB each, e.g. Tesla V100 32 GB / PG500-216.
   Other GPU architectures are not supported by this engine.
 - **PCIe peer-to-peer (P2P)** between the two cards is recommended. Without P2P the engine falls back to host-staged transfers, which is slower.
-- **VRAM at 128K context:** about 28.7 GiB per card at max_ctx=131072 with trunk + MTP loaded (measured peak 29,352 MiB of 32,768 MiB). 256K peaks at about 30.3 GiB per card.
+- **VRAM (2-GPU mode, trunk + MTP):** measured peak about 29.2 GiB per card at 128K context, 30.7 GiB at 256K and 31.7 GiB at 352K (of 31.73 GiB). A 352,000-token prompt is the largest long-context run measured on two cards; 368K does not fit and loading fails with an out-of-memory error. Longer contexts (512K, 1M) were run with the parity tool option `--kv-gpu <id>`, which puts the KV and indexer caches on a third V100.
+- **Bit-exact fallback:** the Tensor Core prefill paths are on by default and are not bit-exact. Set `NEMOCHONK_MOE_WMMA=0 NEMOCHONK_GDP_WY=0 NEMOCHONK_MQA_WMMA=0` for the bit-exact kernels (see README).
 - **Disk:** about 57 GB for the two GGUF files (53.4 GB trunk + 3.5 GB MTP), plus the original safetensors (about 63 GB) if you convert them yourself.
 - **Host RAM:** 64 GB or more recommended (the weights are read through host memory at load time).
 - **Toolchain used for development:** Linux x86_64, CUDA Toolkit **12.8** (nvcc), GCC/G++ 13, CMake 3.23 or newer, GNU Make.
