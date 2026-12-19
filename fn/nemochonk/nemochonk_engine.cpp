@@ -188,7 +188,7 @@ struct CardContext {
     uint32_t * d_p2p_greedy = nullptr;   // [2] words
 
     // Phase 3A: Batched Tensor-Core prefill handle & scratch (chunk <= 256, ~115 MB/card)
-    static constexpr int PF_MAX_B = 512;
+    static constexpr int PF_MAX_B = 2048;
     cublasHandle_t cublas = nullptr;
     int32_t * d_pf_tokens = nullptr;      // [256]
     half * d_pf_w_f16 = nullptr;          // [9264 * 3072] (~57 MB reusable)
