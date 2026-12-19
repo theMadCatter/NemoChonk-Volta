@@ -248,21 +248,42 @@ __global__ void k_f32_to_f16_batch(const float * __restrict__ src, half * __rest
     if (i < n) dst[i] = __float2half(src[i]);
 }
 
+__global__ void k_f32_to_f16_batch_vec4(const float * __restrict__ src, half * __restrict__ dst, int64_t n4) {
+    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 v = __ldg(reinterpret_cast<const float4 *>(src) + i);
+    half2 h0 = __floats2half2_rn(v.x, v.y);
+    half2 h1 = __floats2half2_rn(v.z, v.w);
+    uint2 out;
+    out.x = *reinterpret_cast<uint32_t *>(&h0);
+    out.y = *reinterpret_cast<uint32_t *>(&h1);
+    reinterpret_cast<uint2 *>(dst)[i] = out;
+}
+
 // ---------------- 2. High-BW Streaming Repacked Q8_0 -> FP16 Dequant ----------------
-// 1 block of 256 threads processes 8 Q8_0 blocks (256 elements) with coalesced 16B uint4 reads + half2 stores!
+// 1 block of 256 threads processes 32 Q8_0 blocks (1024 elements): 8 threads/block, uint32 load -> uint2 (half2x2) store!
 __global__ void k_dequant_q8_0_repacked_to_f16(
         const uint4 * __restrict__ qs2,
         const uint16_t * __restrict__ d_f16,
         half * __restrict__ dst_f16,
         size_t total_blocks) {
-    const size_t blk = (size_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    const size_t blk = (size_t) blockIdx.x * 32 + (threadIdx.x >> 3);
     if (blk >= total_blocks) return;
-    const int lane = threadIdx.x & 31;
-    const float d = f16_bits_to_f32(__ldg(d_f16 + blk));
-    // Read 32 int8s via aligned 32-bit loads (8 lanes load 1 uint32_t each? Even simpler: each lane loads 1 byte from qs2)
-    const int8_t * qp = (const int8_t *)(qs2 + blk * 2);
-    float v = d * (float) __ldg(qp + lane);
-    dst_f16[blk * 32 + lane] = __float2half(v);
+    const int sub = threadIdx.x & 7;
+    const uint16_t dbits = __ldg(d_f16 + blk);
+    const half dh = *reinterpret_cast<const half *>(&dbits);
+    const half2 dh2 = __half2half2(dh);
+    const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t *>(qs2 + blk * 2) + sub);
+    const int8_t b0 = (int8_t)(q4 & 0xFFu);
+    const int8_t b1 = (int8_t)((q4 >> 8) & 0xFFu);
+    const int8_t b2 = (int8_t)((q4 >> 16) & 0xFFu);
+    const int8_t b3 = (int8_t)((q4 >> 24) & 0xFFu);
+    half2 h0 = __hmul2(__floats2half2_rn((float) b0, (float) b1), dh2);
+    half2 h1 = __hmul2(__floats2half2_rn((float) b2, (float) b3), dh2);
+    uint2 out;
+    out.x = *reinterpret_cast<uint32_t *>(&h0);
+    out.y = *reinterpret_cast<uint32_t *>(&h1);
+    *reinterpret_cast<uint2 *>(dst_f16 + blk * 32 + sub * 4) = out;
 }
 
 // ---------------- 3. Batched Router Top-K (1 block per token, 16-warp parallel!) ----------------
@@ -3536,13 +3557,18 @@ void launch_soft_relu_sqr_inplace(float * x, int64_t n, float clamp, cudaStream_
 }
 
 void launch_f32_to_f16_batch(const float * src, half * dst, int64_t n, cudaStream_t stream) {
-    k_f32_to_f16_batch<<<(int)((n + 255) / 256), 256, 0, stream>>>(src, dst, n);
+    if ((n & 3) == 0 && (((uintptr_t) src | (uintptr_t) dst) & 15) == 0) {
+        const int64_t n4 = n >> 2;
+        k_f32_to_f16_batch_vec4<<<(int)((n4 + 255) / 256), 256, 0, stream>>>(src, dst, n4);
+    } else {
+        k_f32_to_f16_batch<<<(int)((n + 255) / 256), 256, 0, stream>>>(src, dst, n);
+    }
 }
 
 void launch_dequant_q8_0_repacked_to_f16(
         const uint4 * qs2, const uint16_t * d_f16, half * dst_f16, int N, int K, cudaStream_t stream) {
     const size_t total_blocks = (size_t) N * (K >> 5);
-    k_dequant_q8_0_repacked_to_f16<<<(int)((total_blocks + 7) / 8), 256, 0, stream>>>(qs2, d_f16, dst_f16, total_blocks);
+    k_dequant_q8_0_repacked_to_f16<<<(int)((total_blocks + 31) / 32), 256, 0, stream>>>(qs2, d_f16, dst_f16, total_blocks);
 }
 
 void launch_router_topk_batch(

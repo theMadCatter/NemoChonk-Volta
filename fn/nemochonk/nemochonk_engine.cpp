@@ -778,34 +778,61 @@ struct NemochonkEngine::Impl {
 
 
     // Volta Tensor-Core batched Q8_0 linear: Y[B, N] = beta*Y + X[B, K] @ W[N, K]^T
-    void gemm_q8_tc(CardContext & cc, RepackedQ8_0 W, const float * d_X, float * d_Y,
-                    int B, int N, int K, float beta = 0.0f) {
-        launch_dequant_q8_0_repacked_to_f16(W.qs2, W.d, cc.d_pf_w_f16, N, K, cc.stream);
-        launch_f32_to_f16_batch(d_X, cc.d_pf_x_f16, (int64_t) B * K, cc.stream);
+    // Pads B to a multiple of 8 for cuBLAS Tensor Core alignment when within PF_MAX_B (all prefill buffers are PF_MAX_B-sized).
+    void gemm_q8_tc_ex(cublasHandle_t handle, half * w_f16_buf, half * x_f16_buf, cudaStream_t stream,
+                       RepackedQ8_0 W, const float * d_X, float * d_Y,
+                       int B, int N, int K, float beta = 0.0f, bool convert_x = true) {
+        const int B_pad = ((B + 7) & ~7);
+        const int B_eff = (B_pad <= CardContext::PF_MAX_B && beta == 0.0f) ? B_pad : B;
+        launch_dequant_q8_0_repacked_to_f16(W.qs2, W.d, w_f16_buf, N, K, stream);
+        if (convert_x) {
+            launch_f32_to_f16_batch(d_X, x_f16_buf, (int64_t) B * K, stream);
+            if (B_eff > B) {
+                cudaMemsetAsync(x_f16_buf + (size_t) B * K, 0, (size_t)(B_eff - B) * K * sizeof(half), stream);
+            }
+        }
         const float alpha = 1.0f;
-        cublasGemmEx(cc.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                     N, B, K,
+        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                     N, B_eff, K,
                      &alpha,
-                     cc.d_pf_w_f16, CUDA_R_16F, K,
-                     cc.d_pf_x_f16, CUDA_R_16F, K,
+                     w_f16_buf, CUDA_R_16F, K,
+                     x_f16_buf, CUDA_R_16F, K,
                      &beta,
                      d_Y, CUDA_R_32F, N,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
 
+    void gemm_q8_tc(CardContext & cc, RepackedQ8_0 W, const float * d_X, float * d_Y,
+                    int B, int N, int K, float beta = 0.0f) {
+        gemm_q8_tc_ex(cc.cublas, cc.d_pf_w_f16, cc.d_pf_x_f16, cc.stream, W, d_X, d_Y, B, N, K, beta, true);
+    }
+
     // Volta Tensor-Core batched FP16 linear: Y[B, N] = X[B, K] @ W_f16[N, K]^T
-    void gemm_f16_tc(CardContext & cc, const half * W_f16, const float * d_X, float * d_Y,
-                     int B, int N, int K) {
-        launch_f32_to_f16_batch(d_X, cc.d_pf_x_f16, (int64_t) B * K, cc.stream);
+    void gemm_f16_tc_ex(cublasHandle_t handle, half * x_f16_buf, cudaStream_t stream,
+                        const half * W_f16, const float * d_X, float * d_Y,
+                        int B, int N, int K, bool convert_x = true) {
+        const int B_pad = ((B + 7) & ~7);
+        const int B_eff = (B_pad <= CardContext::PF_MAX_B) ? B_pad : B;
+        if (convert_x) {
+            launch_f32_to_f16_batch(d_X, x_f16_buf, (int64_t) B * K, stream);
+            if (B_eff > B) {
+                cudaMemsetAsync(x_f16_buf + (size_t) B * K, 0, (size_t)(B_eff - B) * K * sizeof(half), stream);
+            }
+        }
         const float alpha = 1.0f, beta = 0.0f;
-        cublasGemmEx(cc.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                     N, B, K,
+        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                     N, B_eff, K,
                      &alpha,
                      W_f16, CUDA_R_16F, K,
-                     cc.d_pf_x_f16, CUDA_R_16F, K,
+                     x_f16_buf, CUDA_R_16F, K,
                      &beta,
                      d_Y, CUDA_R_32F, N,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+
+    void gemm_f16_tc(CardContext & cc, const half * W_f16, const float * d_X, float * d_Y,
+                     int B, int N, int K) {
+        gemm_f16_tc_ex(cc.cublas, cc.d_pf_x_f16, cc.stream, W_f16, d_X, d_Y, B, N, K, true);
     }
 
     void allreduce_batch_f32(float * d0, float * d1, int64_t N) {
