@@ -850,8 +850,14 @@ struct NemochonkEngine::Impl {
 
     void allreduce_batch_f32(float * d0, float * d1, int64_t N) {
         if (use_p2p) {
-            static const bool use_ar_fp16 = !(std::getenv("NEMOCHONK_PF_AR_FP16") && std::strcmp(std::getenv("NEMOCHONK_PF_AR_FP16"), "0") == 0);
-            static const bool use_ar_db   = !(std::getenv("NEMOCHONK_PF_AR_DB")   && std::strcmp(std::getenv("NEMOCHONK_PF_AR_DB"),   "0") == 0);
+            // FP16 P2P all-reduce is opt-in (NEMOCHONK_PF_AR_FP16=1): it halves the PCIe payload
+            // but is not bit-exact vs the FP32 reduction and can flip near-tied top-1 tokens.
+            // The double-buffered single-barrier path measured no gain for FP32, so by default it
+            // is used only together with FP16. Both toggles stay overridable.
+            static const bool use_ar_fp16 = std::getenv("NEMOCHONK_PF_AR_FP16") && std::strcmp(std::getenv("NEMOCHONK_PF_AR_FP16"), "1") == 0;
+            static const bool use_ar_db   = std::getenv("NEMOCHONK_PF_AR_DB")
+                ? std::strcmp(std::getenv("NEMOCHONK_PF_AR_DB"), "0") != 0
+                : use_ar_fp16;
             if (use_ar_db) {
                 const int slot = (int)(pf_epoch & 1u);
                 const uint32_t ep = ++pf_epoch;
