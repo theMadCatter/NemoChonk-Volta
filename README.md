@@ -52,29 +52,71 @@ GGUF/ggml base library). It does not use the ggml CUDA backend.
 ## Performance
 
 Measured on Tesla V100 32 GB (PG500-216) with the trunk + MTP loaded and depth-3 MTP on, unless noted.
-The current numbers are from the performance work on top of the initial release (`00508ea`), measured on
-physical GPUs 1-2 (TP=2), with physical GPU 0 as the third card for `--kv-gpu` runs.
+The numbers are from the performance work on top of the initial release (`00508ea`) and the later prefill
+update, measured on physical GPUs 1-2 (TP=2), with physical GPU 0 as the third card for `--kv-gpu` runs.
 
 ### Prefill and decode vs the initial release
 
-| Test | Initial release (`00508ea`) | Current | Setup |
-| --- | --- | --- | --- |
-| pp512 prefill | 1,494 tok/s | 1,917-2,023 tok/s | Parity tool, `--bench-pp` |
-| pp4096 prefill | 1,428 tok/s | 2,754 tok/s | Parity tool, `--bench-pp` |
-| pp16384 prefill | 1,293 tok/s | 2,406 tok/s | Parity tool, `--bench-pp` |
-| 8K long-context prefill | 1,300 tok/s | 2,321 tok/s | Parity tool, `--bench-longctx 8192` |
-| Greedy MTP decode, 512 / 4K / 16K context | about 123 / 88 / 89 tok/s | about 124 / 89 / 89 tok/s (unchanged) | Parity tool, `tg128` |
-| Greedy MTP decode at 8K | 120.7 tok/s | 118.4 tok/s | Parity tool, long-context benchmark |
-| Server decode, temperature 1.0, top_p 0.95 | 63.2 tok/s | 88.7-95.2 tok/s | OpenAI server |
+| Test | Initial release (`00508ea`) | Previous (`1f7174f`) | Current (default) | Setup |
+| --- | --- | --- | --- | --- |
+| pp512 prefill | 1,494 tok/s | 1,889 tok/s | 2,502 tok/s | Parity tool, `--bench-pp` |
+| pp4096 prefill | 1,428 tok/s | 2,754 tok/s | 2,988 tok/s | Parity tool, `--bench-pp` |
+| pp16384 prefill | 1,293 tok/s | 2,398 tok/s | 2,498 tok/s | Parity tool, `--bench-pp` |
+| 8K long-context prefill | 1,300 tok/s | 2,304 tok/s | 2,437 tok/s | Parity tool, `--bench-longctx 8192` |
+| Greedy MTP decode, 512 / 4K / 16K context | about 123 / 88 / 89 tok/s | about 124 / 89 / 89 tok/s | about 124 / 89 / 89 tok/s (unchanged) | Parity tool, `tg128` |
+| Greedy MTP decode at 8K | 120.7 tok/s | 118.4 tok/s | 118.7 tok/s (unchanged) | Parity tool, long-context benchmark |
+| Server decode, temperature 1.0, top_p 0.95 | 63.2 tok/s | 88.7-95.2 tok/s | not re-measured | OpenAI server |
 
-The prefill gains come from Volta Tensor Core (WMMA) kernels for the MXFP4 MoE, the GDP prefill
+The earlier prefill gains came from Volta Tensor Core (WMMA) kernels for the MXFP4 MoE, the GDP prefill
 (chunkwise WY form) and the MQA attention (flash-style), plus a larger prefill batch (2,048 tokens).
+The previous-column numbers were re-measured in the same session as the current ones (pp512 varies by
+about 10% between runs, so treat small pp512 differences with care).
 Sampled server requests used to fall back to plain decoding without MTP. They now use MTP with
 lossless speculative rejection sampling, which keeps the output distribution of ordinary sampling.
 Greedy decode is essentially unchanged.
 
 Greedy MTP decoding was rechecked against MTP-off after these changes: 64/64 tokens identical at 8K and at 64K
 (`--bench-longctx N --longctx-lossless`).
+
+### Prefill update: faster MXFP4 MoE kernels and overlap
+
+The current default adds three prefill changes, all on by default:
+
+- **MXFP4 MoE prefill kernel with a GPU tile plan.** A small planning kernel on the GPU splits each
+  expert's token rows into M16, M32 or M64 tiles, so experts with few tokens no longer run mostly
+  empty 128-row tiles. The tiles are computed with native Volta `mma.sync.m8n8k4` Tensor Core
+  instructions on 128-wide N tiles, and each MXFP4 weight tile is dequantized once and reused across
+  the tile's rows. The separate deterministic reduce over the top-10 experts is kept, so the MoE output
+  does not depend on atomic ordering. `NEMOCHONK_MOE_MMA=0` goes back to the earlier WMMA MoE kernels.
+- **Dual-stream overlap in the MoE layers.** In the 36 MoE layers the routed-expert branch reads the
+  residual from before attention, so it does not depend on attention/GDP, the attention all-reduce or
+  the shared expert. It now runs on a second, low-priority stream while those run on the main stream.
+  The results are joined before the MoE all-reduce, and the math is unchanged.
+- **Cheaper conversions.** The Q8_0 to FP16 dequant and the FP32 to FP16 conversion before the cuBLAS
+  GEMMs are vectorized, one repeated conversion is skipped, and GEMM batch sizes are padded to a
+  multiple of 8 for the Tensor Cores.
+
+An optional **FP16 P2P all-reduce** (`NEMOCHONK_PF_AR_FP16=1`) sends the prefill all-reduce payload as
+FP16 with a double-buffered, single-barrier exchange. It is off by default because it is not
+bit-exact (see Numerical precision).
+
+The ideas of sizing expert tiles to the token count, planning tiles on the GPU and overlapping
+independent work on a second stream were inspired by the published work of
+[IKISUGI](https://github.com/kuraneko1/IKISUGI) and [Strata](https://github.com/Niko1221/Strata); the
+implementation here is our own.
+
+Measured on 2x V100 (TP=2), parity tool, defaults unless noted:
+
+| Prefill test | Previous (`1f7174f`) | Current default (bit-exact vs previous) | FP16 all-reduce opt-in |
+| --- | ---: | ---: | ---: |
+| pp512 | 1,889 tok/s | 2,502 tok/s (1.32x) | 2,742 tok/s (1.45x) |
+| pp4096 | 2,754 tok/s | 2,988 tok/s (1.09x) | 3,315 tok/s (1.20x) |
+| pp16384 | 2,398 tok/s | 2,498 tok/s (1.04x) | 2,748 tok/s (1.15x) |
+| 8K long-context | 2,304 tok/s | 2,437 tok/s (1.06x) | 2,654 tok/s (1.15x) |
+| 64K long-context | 2,103 tok/s | 2,175 tok/s (1.03x) | 2,365 tok/s (1.12x) |
+
+Decode is unchanged: greedy `tg128` about 124 / 89 / 89 tok/s at 512 / 4K / 16K context, greedy MTP
+about 115 tok/s at 512 and 93 tok/s at 4K, and MTP decode at 64K about 109 tok/s.
 
 ### Long context
 
@@ -98,6 +140,10 @@ Parity tool, `--mtp --draft-k 3 --bench-longctx N`, `max_ctx = N + 2048`. The ne
 | 1,000,000 | 3 GPUs, `--kv-gpu` | 757.0 s | 1,321 tok/s | 74.4 tok/s | 73% | 4.06 GiB | found, 50% depth |
 | 1,000,000 | 3 GPUs, `--kv-gpu` | 757.6 s | 1,320 tok/s | 60.6 tok/s | 54% | 4.06 GiB | found, 90% depth |
 
+The rows from 128K up were measured before the prefill update and were not re-run. At 64K the current
+default measures 2,175 tok/s (30.1 s), and 2,365 tok/s (27.7 s) with the FP16 all-reduce opt-in; the
+needle was found and MTP-on matched MTP-off 64/64 in both cases.
+
 The 2-GPU limit is VRAM. Each card holds the TP=2 weights plus its share of the caches and prefill
 workspace, and the per-token caches (8 DSA layers plus the MTP block, KV and indexer K, plus indexer
 score buffers) grow with `max_ctx`. At 352K only about 0.05 GiB per card is left at peak, and 368K
@@ -117,6 +163,13 @@ NEMOCHONK_MOE_WMMA=0 NEMOCHONK_GDP_WY=0 NEMOCHONK_MQA_WMMA=0 ./build/bin/fnfl-ne
 
 The bit-exact fallback still runs pp4096 at 2,005 tok/s.
 
+The prefill update keeps the default path bit-exact against the previous version (`1f7174f`): the
+full-vocabulary logits after prefill were identical (0 differing values out of 262,144) for 64, 512,
+2,048 and 4,096-token prompts. The FP16 all-reduce opt-in is not bit-exact: logits moved by up to about
+0.44 (mean about 0.04-0.06), and at 2,048 tokens the top-1 token changed where the top two logits were
+almost tied (margin 0.003). It also slightly changes MTP acceptance. Use it only when a small chance of
+different output on near-ties is acceptable.
+
 ### Environment flags and options
 
 | Flag | Default | Effect |
@@ -124,6 +177,10 @@ The bit-exact fallback still runs pp4096 at 2,005 tok/s.
 | `NEMOCHONK_MOE_WMMA=0` | on | Use the bit-exact MXFP4 MoE prefill kernels instead of the WMMA ones |
 | `NEMOCHONK_GDP_WY=0` | on | Use the earlier GDP Householder prefill instead of the chunkwise WY Tensor Core path |
 | `NEMOCHONK_MQA_WMMA=0` | on | Use the earlier MQA prefill attention instead of the flash-style WMMA kernel |
+| `NEMOCHONK_MOE_MMA=0` | on | Use the earlier WMMA MXFP4 MoE prefill kernels instead of the `mma.sync` kernels with the GPU tile plan |
+| `NEMOCHONK_PF_OVERLAP=0` | on | Run the routed MoE branch in sequence instead of overlapping it with attention/GDP, the attention all-reduce and the shared expert |
+| `NEMOCHONK_PF_AR_FP16=1` | off | Opt in to the FP16 P2P all-reduce for prefill (faster, not bit-exact; see Numerical precision) |
+| `NEMOCHONK_PF_AR_DB=0/1` | follows FP16 | Double-buffered single-barrier all-reduce. Default on only when `NEMOCHONK_PF_AR_FP16=1`; it gave no gain for FP32 |
 | `NEMOCHONK_NEEDLE_DEPTH=<0..100>` | unset | Parity tool only: put the long-context needle at that depth (percent) in the prompt. Unset keeps it near the start |
 | `--kv-gpu <id>` | off | Parity tool only: put the KV and indexer caches on a third V100 (index within `CUDA_VISIBLE_DEVICES`) |
 | `NEMOCHONK_GPU0_BOOST=0` | on | Turn off the KV-GPU boost keeper (only used with `--kv-gpu`) |
@@ -145,10 +202,11 @@ Tuning knobs (defaults in parentheses): `NEMOCHONK_GPU0_BOOST_IDLE_MS` (1000), `
 
 From an Nsight Systems profile of prefill after these changes, the largest shares of GPU kernel time are:
 
-- the MXFP4 MoE WMMA up and down kernels, about 29% together;
+- the MXFP4 MoE WMMA up and down kernels, about 29% together (before the prefill update);
 - cuBLAS Tensor Core GEMMs, about 15%;
 - the GDP WY prep and recurrence kernels, about 15% together;
-- P2P allreduce waits, about 7%;
+- P2P allreduce waits, about 7%. Counting the P2P transfers as well, the TP=2 all-reduce takes roughly
+  a quarter of prefill time, which is why sending it as FP16 helps;
 - the DSA indexer (exact refine and top-k), about 8%.
 
 
@@ -159,13 +217,14 @@ projects, not measured here, and setups and test conditions differ, so treat the
 
 | Engine | Prefill | Decode | Notes |
 | --- | --- | --- | --- |
-| nemochonk-volta (this repo) | 2,754 tok/s (pp4096), 2,321 tok/s (8K long-context) | about 124 tok/s greedy MTP at 512 context, 118 tok/s at 8K | TP=2 |
+| nemochonk-volta (this repo) | 2,988 tok/s (pp4096), 2,437 tok/s (8K long-context); 3,315 and 2,654 tok/s with the FP16 all-reduce opt-in | about 124 tok/s greedy MTP at 512 context, 118 tok/s at 8K | TP=2 |
 | [Project Maya](https://github.com/mw00/project-maya) | 2,580 tok/s at 2K, 2,885 tok/s at 8K | 124.3 tok/s | TP=2 |
 | [ninfer TP2](https://github.com/odyssey1794/ninfer-all-nemochonk-tp2) | 2,609 tok/s | 115.1 tok/s | TP=2 |
 | [IKISUGI](https://github.com/kuraneko1/IKISUGI) | 4,499 tok/s | 103.4 tok/s | Volta fork of [Strata](https://github.com/Niko1221/Strata), layer split |
 
 On prefill, this engine is ahead of ninfer's published 2,609 tok/s and ahead of Maya at 2K, while Maya
-is ahead at 8K (2,885 vs 2,321 tok/s). IKISUGI's published prefill (4,499 tok/s) is well ahead. On
+is ahead at 8K (2,885 vs 2,437 tok/s; 2,654 tok/s with the FP16 opt-in, still below Maya). IKISUGI's
+published prefill (4,499 tok/s) is well ahead. On
 decode, this engine is close to Maya and ninfer and ahead of IKISUGI's published 103.4 tok/s.
 
 <p align="center">

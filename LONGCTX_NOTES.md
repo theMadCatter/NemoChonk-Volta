@@ -50,3 +50,13 @@ The 2-GPU limit is VRAM: at 352K only about 0.05 GiB per card is free at peak. B
 `max_ctx` that did not fit (368K on 2 GPUs) loaded anyway, because failed `cudaMalloc` calls were not
 checked, and the run produced `<unk>` output. Loading now fails with an out-of-memory error that names
 `max_ctx`, and the long-context benchmark refuses a prompt that does not fit in `max_ctx`.
+
+## Part D: 64K Prefill After the Prefill Update
+
+Same tool and setup as Part C (--mtp --draft-k 3 --bench-longctx 65536 --longctx-lossless, TP=2 on physical GPUs 1-2). Longer contexts were not re-run after this update.
+
+| Prompt tokens | Setup | Build | Prefill | MTP decode (tg128) | Needle | MTP-on vs MTP-off |
+| ---: | --- | --- | ---: | ---: | --- | --- |
+| 65,536 | 2 GPUs | previous (1f7174f) | 2,103 tok/s (31.16 s) | 109.5 tok/s | found | 64/64 identical |
+| 65,536 | 2 GPUs | current default (bit-exact vs previous) | 2,177 tok/s (30.11 s) | 109.3 tok/s | found | 64/64 identical |
+| 65,536 | 2 GPUs | NEMOCHONK_PF_AR_FP16=1 (opt-in, not bit-exact) | 2,362 tok/s (27.75 s) | 111.4 tok/s | found | 64/64 identical |
