@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #include <mma.h>
 using namespace nvcuda;
 // Phase 3A: Batched Volta (sm_70) Tensor-Core Prefill Kernels for Mistral 5 Nano (nemochonk-volta).

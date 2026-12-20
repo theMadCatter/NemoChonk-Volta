@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #pragma once
 
 // Nemochonk (Mistral 5 Nano 95B-A7B) types, hyperparameters, and quant block layouts.

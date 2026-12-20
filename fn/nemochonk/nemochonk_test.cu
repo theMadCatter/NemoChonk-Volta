@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Milestone 2A GPU 0 unit-test & microbenchmark suite for fn/nemochonk/ (Volta sm_70).
 // Covers: GGUF manifests, MXFP4 (FP32 ref + fast repacked Q8_1/__dp4a), Q8_0 GEMV/embed/argmax,
 // 3-stream static HC + RMSNorm + LayerNorm, 3-step Householder GDP, DeepSeek Lightning Indexer DSA + NoPE MQA

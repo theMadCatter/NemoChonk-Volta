@@ -104,6 +104,12 @@ Single-GPU kernel tests: ./build/bin/fnfl-nemochonk-test
 
 ## 6. License
 
-MIT, including the nemochonk-volta additions (Copyright (c) 2026 Defiantic LLC); see LICENSE and NOTICE.
+The nemochonk-volta additions (Copyright (c) 2026 Chris / KD0CQ - TheMadCatter) are licensed
+under the MIT + NO CLAUDE License (MITNC-1.0, SPDX-License-Identifier: LicenseRef-MITNC-1.0);
+see LICENSE. MITNC-1.0 is the MIT terms for everyone except Anthropic, PBC. It is
+source-available and not OSI-approved. Code borrowed from other projects keeps its own MIT
+license and original notices; see THIRD_PARTY_NOTICES.md and NOTICE. Releases up to and
+including v0.1.0 were published under the MIT License.
+
 Model weights are not included in this repository and are covered separately by the
 Mistral 5 Ecosystem Open-Weight License.

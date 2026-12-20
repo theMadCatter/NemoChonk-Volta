@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // OpenAI-compatible HTTP server for Nemochonk-Volta (Mistral 5 Nano on TP=2 Tesla V100s).
 // Links directly to fn::nemochonk::NemochonkEngine, llama vocab, cpp-httplib, and nlohmann/json.
 

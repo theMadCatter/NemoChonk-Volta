@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #pragma once
 
 // Phase 3B: Fused Depth-3 MTP Speculative Decoding & Bit-Exact B=4 Trunk Verification Kernels (sm_70).

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 set(TARGET fnfl-nemochonk-server)
 add_executable(${TARGET} fnfl-nemochonk-server.cpp)
 install(TARGETS ${TARGET} RUNTIME)

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #pragma once
 
 // Public host-side interface for fn/nemochonk/ (no CUDA headers; obeys fn/tools/check-includes.py).

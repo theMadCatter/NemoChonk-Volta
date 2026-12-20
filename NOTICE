@@ -10,9 +10,9 @@ license texts for the code that remains are listed below.
 
 | Component | Origin | License | License file |
 | --- | --- | --- | --- |
-| llama.cpp tokenizer and library sources (src/, include/) and the ggml CPU base library (ggml/) | ggml-org/llama.cpp and contributors (see AUTHORS) | MIT, Copyright (c) 2023-2026 The ggml authors | LICENSE |
-| GGUF reader (fn/borrowed/) and shared engine headers (fn/fnfl.h, fn/cache_settings.h), plus Volta groundwork the engine grew from | Chinook (github.com/danexpo/chinook) and FNFL (github.com/bitexploder/fnfl-v100) | MIT | LICENSE |
-| Build scripts (cmake/) | ggml-org/llama.cpp | MIT | LICENSE |
+| llama.cpp tokenizer and library sources (src/, include/) and the ggml CPU base library (ggml/) | ggml-org/llama.cpp and contributors (see AUTHORS) | MIT, Copyright (c) 2023-2026 The ggml authors | THIRD_PARTY_NOTICES.md |
+| GGUF reader (fn/borrowed/) and shared engine headers (fn/fnfl.h, fn/cache_settings.h), plus Volta groundwork the engine grew from | Chinook (github.com/danexpo/chinook) and FNFL (github.com/bitexploder/fnfl-v100) | MIT | THIRD_PARTY_NOTICES.md |
+| Build scripts (cmake/) | ggml-org/llama.cpp | MIT | THIRD_PARTY_NOTICES.md |
 
 ## Vendored third-party libraries
 
@@ -34,7 +34,14 @@ and convert the weights.
 
 The nemochonk-volta additions (the dedicated Volta engine in fn/nemochonk/,
 tools/fnfl-nemochonk-server/, tools/fnfl-nemochonk-parity/ and related changes)
-are Copyright (c) 2026 Defiantic LLC and are licensed under the MIT License,
-the same license as the upstream code. The root LICENSE file carries both the
-nemochonk-volta and the upstream ggml/llama.cpp MIT copyright notices. The
-Chinook and FNFL code this tree borrows from is MIT-licensed as well.
+are Copyright (c) 2026 Chris / KD0CQ - TheMadCatter and are licensed under the
+MIT + NO CLAUDE License (MITNC-1.0, SPDX-License-Identifier: LicenseRef-MITNC-1.0),
+reproduced in the root LICENSE file. MITNC-1.0 is the MIT terms for everyone
+except Anthropic, PBC; it is source-available and not OSI-approved.
+
+The borrowed llama.cpp/ggml, Chinook and FNFL code, and the vendored
+cpp-httplib and nlohmann/json libraries, keep their original copyright notices
+and remain under the MIT License. The MIT license texts and copyright holders
+for those components are collected in THIRD_PARTY_NOTICES.md.
+
+Releases up to and including v0.1.0 were published under the MIT License.

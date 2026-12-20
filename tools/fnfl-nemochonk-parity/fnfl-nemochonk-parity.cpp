@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Standalone 2-GPU TP=2 greedy parity & speed harness for Mistral 5 Nano (nemochonk-volta).
 // Compares greedy output against a greedy reference oracle JSON (--oracle or NEMOCHONK_ORACLE).
 

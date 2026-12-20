@@ -275,8 +275,13 @@ behind your own authenticated proxy.
 
 ## License
 
-MIT, including the nemochonk-volta additions (Copyright (c) 2026 Defiantic LLC). See [LICENSE](LICENSE)
-and [NOTICE](NOTICE).
+The nemochonk-volta additions (Copyright (c) 2026 Chris / KD0CQ - TheMadCatter) are licensed
+under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), `SPDX-License-Identifier: LicenseRef-MITNC-1.0`.
+MITNC-1.0 is the MIT terms for everyone except Anthropic, PBC. It is source-available and
+not OSI-approved. Code borrowed from other projects (llama.cpp/ggml, Chinook/FNFL and the
+vendored libraries) keeps its own MIT license and original notices; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [NOTICE](NOTICE). Releases up to and
+including v0.1.0 were published under the MIT License.
 
 **Model weights are not included.** No weights or GGUF files are in this repository. Mistral 5 Nano is
 released by Mistral under the Mistral 5 Ecosystem Open-Weight License, which applies to the weights

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #include "fn/nemochonk/nemochonk_kernels.cuh"
 
 #include <cmath>

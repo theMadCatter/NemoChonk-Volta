@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #pragma once
 
 // Volta (sm_70) CUDA kernels for Mistral 5 Nano (nemochonk).

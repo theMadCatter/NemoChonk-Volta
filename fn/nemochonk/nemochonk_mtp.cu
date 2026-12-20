@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #include "nemochonk_kernels.cuh"
 // Phase 3B: Fused Depth-3 MTP Speculative Decoding & Bit-Exact B=4 Trunk Verification Kernels (sm_70).
 
