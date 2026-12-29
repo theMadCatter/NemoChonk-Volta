@@ -740,6 +740,7 @@ static void print_usage() {
         "  --no-prefix-cache    Disable recurrent-checkpoint prefix caching\n"
         "  --gpus <g0,g1>       CUDA device indices (default: 0,1)\n"
         "  --max-ctx <N>        Maximum context length (default: 65536)\n"
+        "  --kv-gpu <id>        Optional 3rd GPU holding KV + indexer caches (default: -1 = 2-GPU mode)\n"
         "  --draft-k <K>        MTP draft depth 1..3 (default: 3)\n"
         "  --host <addr>        Bind host (default: 127.0.0.1)\n"
         "  --port <port>        Bind port (default: 8099)\n"
@@ -756,6 +757,7 @@ int main(int argc, char ** argv) {
     std::string host = "127.0.0.1";
     int port = 8099;
     int gpu0 = 0, gpu1 = 1;
+    int kv_gpu = -1;
     bool use_graph = true;
 
     ServerContext ctx;
@@ -769,6 +771,7 @@ int main(int argc, char ** argv) {
         else if (std::strcmp(argv[i], "--gpus") == 0 && i + 1 < argc) {
             if (std::sscanf(argv[++i], "%d,%d", &gpu0, &gpu1) != 2) { print_usage(); return 1; }
         }
+        else if (std::strcmp(argv[i], "--kv-gpu") == 0 && i + 1 < argc) kv_gpu = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) ctx.max_ctx = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--draft-k") == 0 && i + 1 < argc) ctx.draft_k = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
@@ -790,9 +793,9 @@ int main(int argc, char ** argv) {
     }
 
     std::string err;
-    std::printf("[nemochonk-server] Loading trunk model onto GPUs (%d, %d), max_ctx=%d...\n", gpu0, gpu1, ctx.max_ctx);
+    std::printf("[nemochonk-server] Loading trunk model onto GPUs (%d, %d), kv_gpu=%d, max_ctx=%d...\n", gpu0, gpu1, kv_gpu, ctx.max_ctx);
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!ctx.engine.load(model_path, gpu0, gpu1, ctx.max_ctx, err)) {
+    if (!ctx.engine.load(model_path, gpu0, gpu1, ctx.max_ctx, err, kv_gpu)) {
         std::fprintf(stderr, "[nemochonk-server] Engine load failed: %s\n", err.c_str());
         llama_vocab_free(ctx.vocab);
         return 1;
@@ -814,8 +817,8 @@ int main(int argc, char ** argv) {
         std::printf("[nemochonk-server] MTP loaded in %.2f s (draft_k=%d)\n", mtp_s, ctx.draft_k);
     }
 
-    for (int gi = 0; gi < 2; ++gi) {
-        cudaSetDevice(gi == 0 ? gpu0 : gpu1);
+    for (int gi = 0; gi < (kv_gpu >= 0 ? 3 : 2); ++gi) {
+        cudaSetDevice(gi == 0 ? gpu0 : (gi == 1 ? gpu1 : kv_gpu));
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         std::printf("[nemochonk-server] GPU %d VRAM: %.2f / %.2f GiB used (%.2f GiB free)\n",
