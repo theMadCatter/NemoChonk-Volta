@@ -63,8 +63,8 @@ update, measured on physical GPUs 1-2 (TP=2), with physical GPU 0 as the third c
 | pp4096 prefill | 1,428 tok/s | 2,754 tok/s | 2,988 tok/s | Parity tool, `--bench-pp` |
 | pp16384 prefill | 1,293 tok/s | 2,398 tok/s | 2,498 tok/s | Parity tool, `--bench-pp` |
 | 8K long-context prefill | 1,300 tok/s | 2,304 tok/s | 2,437 tok/s | Parity tool, `--bench-longctx 8192` |
-| Greedy MTP decode, 512 / 4K / 16K context | about 123 / 88 / 89 tok/s | about 124 / 89 / 89 tok/s | about 124 / 89 / 89 tok/s (unchanged) | Parity tool, `tg128` |
-| Greedy MTP decode at 8K | 120.7 tok/s | 118.4 tok/s | 118.7 tok/s (unchanged) | Parity tool, long-context benchmark |
+| Greedy MTP decode, 512 / 4K / 16K context | about 123 / 88 / 89 tok/s | about 124 / 89 / 89 tok/s | about 124 / 89 / 89 tok/s (unchanged by the prefill update) | Parity tool, `tg128` |
+| Greedy MTP decode at 8K | 120.7 tok/s | 118.4 tok/s | 118.7 tok/s (unchanged by the prefill update) | Parity tool, long-context benchmark |
 | Server decode, temperature 1.0, top_p 0.95 | 63.2 tok/s | 88.7-95.2 tok/s | not re-measured | OpenAI server |
 
 The earlier prefill gains came from Volta Tensor Core (WMMA) kernels for the MXFP4 MoE, the GDP prefill
@@ -73,7 +73,8 @@ The previous-column numbers were re-measured in the same session as the current 
 about 10% between runs, so treat small pp512 differences with care).
 Sampled server requests used to fall back to plain decoding without MTP. They now use MTP with
 lossless speculative rejection sampling, which keeps the output distribution of ordinary sampling.
-Greedy decode is essentially unchanged.
+Greedy decode is essentially unchanged by the prefill work. The later decode update
+(December 29, 2026, below) speeds it up.
 
 Greedy MTP decoding was rechecked against MTP-off after these changes: 64/64 tokens identical at 8K and at 64K
 (`--bench-longctx N --longctx-lossless`).
@@ -115,8 +116,27 @@ Measured on 2x V100 (TP=2), parity tool, defaults unless noted:
 | 8K long-context | 2,304 tok/s | 2,437 tok/s (1.06x) | 2,654 tok/s (1.15x) |
 | 64K long-context | 2,103 tok/s | 2,175 tok/s (1.03x) | 2,365 tok/s (1.12x) |
 
-Decode is unchanged: greedy `tg128` about 124 / 89 / 89 tok/s at 512 / 4K / 16K context, greedy MTP
+The prefill update leaves decode unchanged: greedy `tg128` about 124 / 89 / 89 tok/s at 512 / 4K / 16K context, greedy MTP
 about 115 tok/s at 512 and 93 tok/s at 4K, and MTP decode at 64K about 109 tok/s.
+
+### Decode update (December 29, 2026)
+
+Five changes to decode are now on `main`, all bit-exact:
+
+- **MTP P2P sentinel fix** ([#1](https://github.com/theMadCatter/NemoChonk-Volta/pull/1)). `nemochonk_mtp.cu` defined its own P2P sentinel (`0xDEADBEEF`), which shadowed the shared one, so the MTP verify4 greedy sync could treat a freshly initialized ring slot as arrived data. In a load test, MTP diverged from greedy decode in 72 of 100 runs before the fix and in 0 of 200 runs after it.
+- **Parallel top-k reduce** ([#2](https://github.com/theMadCatter/NemoChonk-Volta/pull/2)): +6.95% decode. The serial scan that finds the bin holding the k-th score is split across the block.
+- **Two-stage MQA attention** ([#3](https://github.com/theMadCatter/NemoChonk-Volta/pull/3)): +10.17% decode. Decode and verify4 attention scores are computed in parallel, then accumulated in the original order.
+- **MoE verify4 slot grid** ([#4](https://github.com/theMadCatter/NemoChonk-Volta/pull/4)): +3.63% decode. The verify4 MXFP4 MoE grids are sized by the routed slots instead of all 512 experts. This affects MTP verify only.
+- **Indexer grid cap** ([#5](https://github.com/theMadCatter/NemoChonk-Volta/pull/5)): +4.77% decode, measured on top of the other three. The lightning-indexer grid is capped and each block strides over positions, so a large `max_ctx` no longer launches mostly empty blocks.
+
+The Thermite Judge measured the four kernel fixes together at +28.31% decode at 1M max-ctx
+(p=3.8e-8), bit-exact. On the live engine on 3x V100 (TP=2 plus a KV GPU, 1M max-ctx), greedy decode
+went from 82.7 to 101.6 tok/s and MTP decode from 113.4 to 151.1 tok/s, with the logit hash unchanged.
+The decode figures in the tables above and below were measured before this update and have not been
+re-run.
+
+An FP16 all-reduce was left out because it is not bit-exact (KLD 0.00084 against the default FP32
+all-reduce).
 
 ### Long context
 
@@ -142,7 +162,8 @@ Parity tool, `--mtp --draft-k 3 --bench-longctx N`, `max_ctx = N + 2048`. The ne
 
 The rows from 128K up were measured before the prefill update and were not re-run. At 64K the current
 default measures 2,175 tok/s (30.1 s), and 2,365 tok/s (27.7 s) with the FP16 all-reduce opt-in; the
-needle was found and MTP-on matched MTP-off 64/64 in both cases.
+needle was found and MTP-on matched MTP-off 64/64 in both cases. The MTP decode figures in this table
+are from before the December 29, 2026 decode update.
 
 The 2-GPU limit is VRAM. Each card holds the TP=2 weights plus its share of the caches and prefill
 workspace, and the per-token caches (8 DSA layers plus the MTP block, KV and indexer K, plus indexer
@@ -217,7 +238,7 @@ projects, not measured here, and setups and test conditions differ, so treat the
 
 | Engine | Prefill | Decode | Notes |
 | --- | --- | --- | --- |
-| nemochonk-volta (this repo) | 2,988 tok/s (pp4096), 2,437 tok/s (8K long-context); 3,315 and 2,654 tok/s with the FP16 all-reduce opt-in | about 124 tok/s greedy MTP at 512 context, 118 tok/s at 8K | TP=2 |
+| nemochonk-volta (this repo) | 2,988 tok/s (pp4096), 2,437 tok/s (8K long-context); 3,315 and 2,654 tok/s with the FP16 all-reduce opt-in | about 124 tok/s greedy MTP at 512 context, 118 tok/s at 8K (before the Dec 29, 2026 decode update) | TP=2 |
 | [Project Maya](https://github.com/mw00/project-maya) | 2,580 tok/s at 2K, 2,885 tok/s at 8K | 124.3 tok/s | TP=2 |
 | [ninfer TP2](https://github.com/odyssey1794/ninfer-all-nemochonk-tp2) | 2,609 tok/s | 115.1 tok/s | TP=2 |
 | [IKISUGI](https://github.com/kuraneko1/IKISUGI) | 4,499 tok/s | 103.4 tok/s | Volta fork of [Strata](https://github.com/Niko1221/Strata), layer split |
