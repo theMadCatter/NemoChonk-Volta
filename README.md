@@ -191,6 +191,34 @@ full-vocabulary logits after prefill were identical (0 differing values out of 2
 almost tied (margin 0.003). It also slightly changes MTP acceptance. Use it only when a small chance of
 different output on near-ties is acceptable.
 
+### Multi-slot serving (greedy stage)
+
+`fnfl-nemochonk-server --kv-gpu <id> --slots 4 --max-ctx 262144` serves up to four requests at once, each
+with its own `--max-ctx` context. The default is `--slots 1`, which keeps the single-request path unchanged.
+
+- Each slot has its own KV and indexer caches, GDP recurrent state and prefix cache. A new request goes to the
+  idle slot with the longest reusable prefix.
+- Active slots decode together in one batched pass. Weight-sharing work uses the bit-exact verify kernels;
+  GDP, KV append, indexer and attention use per-row copies of the single-sequence kernels. Every slot's greedy
+  output is token-identical to running that request alone.
+- A lone request uses the original single-sequence decode path.
+- While one request is being prefilled, the other slots keep decoding between groups of prefill layers.
+  Prefill chunk sizes are unchanged.
+- MTP is disabled when `--slots` is greater than 1. Requests with temperature above 0 are sampled per slot.
+- `/health` reports `slots`, `busy_slots` and `queued`, and `/slots` lists each slot's state.
+- `fnfl-nemochonk-multislot --model <gguf> --corpus <text>` checks parity and measures throughput.
+
+Greedy decode on three V100s (TP=2 plus `--kv-gpu`), 4 x 256K slots, tok/s per request / aggregate:
+
+| Context | 1 slot | 2 slots | 3 slots | 4 slots |
+| --- | --- | --- | --- | --- |
+| 512 | 117.2 | 97.7 / 195.5 | 90.6 / 271.7 | 81.6 / 326.4 |
+| 4,096 | 96.1 | 81.0 / 162.0 | 73.0 / 218.9 | 65.5 / 262.1 |
+| 16,384 | 95.3 | 78.4 / 156.8 | 70.3 / 210.8 | 62.8 / 251.2 |
+
+A mixed batch of 240K, 20K, 5K and 700-token contexts decodes at 59.8 tok/s per request (239.4 aggregate).
+The batched indexer uses a capped, strided grid so that shorter slots do not pay for the longest one.
+
 ### Environment flags and options
 
 | Flag | Default | Effect |
@@ -204,6 +232,8 @@ different output on near-ties is acceptable.
 | `NEMOCHONK_PF_AR_DB=0/1` | follows FP16 | Double-buffered single-barrier all-reduce. Default on only when `NEMOCHONK_PF_AR_FP16=1`; it gave no gain for FP32 |
 | `NEMOCHONK_NEEDLE_DEPTH=<0..100>` | unset | Parity tool only: put the long-context needle at that depth (percent) in the prompt. Unset keeps it near the start |
 | `--kv-gpu <id>` | off | Parity tool only: put the KV and indexer caches on a third V100 (index within `CUDA_VISIBLE_DEVICES`) |
+| `--slots <N>` | 1 | Server only: concurrent request slots (1-4), each `--max-ctx` long. Needs `--kv-gpu`; disables MTP |
+| `NEMOCHONK_MS_INTERLEAVE=<x>` | 1.0 | Multi-slot only: decode time given per unit of prefill time while both run. 0 turns interleaving off |
 | `NEMOCHONK_GPU0_BOOST=0` | on | Turn off the KV-GPU boost keeper (only used with `--kv-gpu`) |
 
 If `max_ctx` is too large for GPU memory, `load()` or the MTP load fails and the tool exits with a
@@ -289,6 +319,7 @@ behind your own authenticated proxy.
 | `fn/fnfl.h`, `fn/cache_settings.h` | Engine interface header and cache settings |
 | `tools/fnfl-nemochonk-server/` | OpenAI-compatible server |
 | `tools/fnfl-nemochonk-parity/` | Parity checks and benchmarks |
+| `tools/fnfl-nemochonk-multislot/` | Multi-slot parity checks and throughput benchmarks |
 | `src/`, `ggml/`, `include/` | llama.cpp tokenizer and ggml CPU base library |
 | `vendor/` | cpp-httplib and nlohmann/json |
 | `ARCHITECTURE.md` | Model architecture and tensor layout notes |

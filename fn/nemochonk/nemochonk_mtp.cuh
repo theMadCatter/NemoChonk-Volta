@@ -181,4 +181,16 @@ void launch_mxfp4_grouped_moe_verify4(
     int top_k, int n_expert, int D_lat, int F_loc,
     float relu_clamp, cudaStream_t stream);
 
+
+// Multi-slot variants for B in 1..4 rows (same per-row arithmetic as the B=4 kernels).
+void launch_quant_q8_1_rows(const float * x, BlockQ8_1 * qx, int B, int K, cudaStream_t stream);
+void launch_q8_0_repacked_gemm_rows_preq_f32(const uint4 * W_qs2, const uint16_t * W_d, const BlockQ8_1 * qx,
+    float * y, int B, int N, int K, float relu_clamp, bool accum, cudaStream_t stream);
+void launch_mxfp4_grouped_moe_rows(
+    const uint4 * up_qs, const uint8_t * up_e, const uint4 * dn_qs, const uint8_t * dn_e,
+    const float * lat_in, const int32_t * exp_off, const int32_t * sort_tok,
+    const int32_t * sort_slot, const float * sort_w, BlockQ8_1 * qx, BlockQ8_1 * qh,
+    float * partials, float * out, int B, int top_k, int n_expert, int D_lat, int F_loc,
+    float relu_clamp, cudaStream_t stream);
+
 } // namespace fn::nemochonk

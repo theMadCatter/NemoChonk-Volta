@@ -18,7 +18,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -506,6 +511,8 @@ struct SamplingParams {
     bool has_seed = false;
     uint64_t seed = 0;
     std::vector<std::string> stop;
+    bool return_token_ids = false;
+    bool ignore_eos = false;
 };
 
 static bool parse_sampling_params(const json & req, int max_ctx, int prompt_tokens,
@@ -539,6 +546,8 @@ static bool parse_sampling_params(const json & req, int max_ctx, int prompt_toke
         out.has_seed = true;
         out.seed = (uint64_t) req["seed"].get<int64_t>();
     }
+    out.return_token_ids = json_bool(req, "return_token_ids", false);
+    out.ignore_eos = json_bool(req, "ignore_eos", false);
     if (req.contains("stop") && !req["stop"].is_null()) {
         if (req["stop"].is_string()) {
             std::string s = req["stop"].get<std::string>();
@@ -573,6 +582,8 @@ struct ParsedToolCall {
     std::string arguments;
 };
 
+class SlotScheduler;
+
 struct ServerContext {
     fn::nemochonk::NemochonkEngine engine;
     llama_vocab * vocab = nullptr;
@@ -584,6 +595,8 @@ struct ServerContext {
     bool use_prefix_cache = true;
     int  prefix_cache_stride = 4096;
     int64_t created_ts = 0;
+    int n_slots = 1;
+    SlotScheduler * sched = nullptr;
 
     std::vector<int32_t> tokenize(const std::string & text, bool add_special, bool parse_special) const {
         std::vector<llama_token> toks(text.size() + 32);
@@ -638,11 +651,272 @@ struct GenMetrics {
     double decode_ms = 0.0;
     bool hit_eos = false;
     bool hit_length = false;
+    int slot = -1;
+    std::vector<int32_t> token_ids;
+};
+
+
+// ---- Multi-slot scheduler (--slots 2..4) ----
+// One engine thread owns the GPUs. HTTP handler threads enqueue a SlotJob and drain its token queue.
+using ms_clk = std::chrono::steady_clock;
+static double ms_since(ms_clk::time_point t) { return std::chrono::duration<double, std::milli>(ms_clk::now() - t).count(); }
+
+struct SlotJob {
+    std::vector<int32_t> prompt;
+    SamplingParams sp;
+    std::mt19937_64 rng;
+    bool greedy = true;
+    int slot = -1;
+    int pos = 0;
+    int32_t next = 0;
+    int emitted = 0;
+    bool hit_eos = false, hit_length = false;
+    int cached = 0;
+    double prompt_ms = 0.0, decode_ms = 0.0;
+    ms_clk::time_point t_enq, t_dec;
+    std::atomic<bool> cancel{false};
+    // shared with the handler
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<int32_t> q;
+    bool done = false;
+};
+
+class SlotScheduler {
+public:
+    explicit SlotScheduler(ServerContext & c) : ctx(c), n(c.n_slots), act((size_t) n), last_used((size_t) n, 0) {
+        if (const char * e = std::getenv("NEMOCHONK_MS_INTERLEAVE")) interleave = std::atof(e);
+        ctx.engine.set_prefill_hook([this](int il, int chunk) { on_prefill_layer(il, chunk); });
+        th = std::thread([this] { loop(); });
+    }
+    ~SlotScheduler() {
+        { std::lock_guard<std::mutex> lk(mu); stop = true; }
+        cv.notify_all();
+        if (th.joinable()) th.join();
+        ctx.engine.set_prefill_hook(nullptr);
+    }
+    void submit(const std::shared_ptr<SlotJob> & j) {
+        j->t_enq = ms_clk::now();
+        { std::lock_guard<std::mutex> lk(mu); pending.push_back(j); }
+        cv.notify_all();
+    }
+    json status() {
+        std::lock_guard<std::mutex> lk(mu);
+        json arr = json::array();
+        int busy = 0;
+        for (int s = 0; s < n; ++s) {
+            const auto & st = view[(size_t) s];
+            if (st.busy) ++busy;
+            arr.push_back({{"id", s}, {"busy", st.busy}, {"state", st.busy ? (st.prefill ? "prefill" : "decode") : "idle"},
+                           {"n_ctx", ctx.max_ctx}, {"pos", st.pos}, {"prompt_tokens", st.prompt}, {"generated", st.gen}});
+        }
+        return json{{"slots", n}, {"busy", busy}, {"queued", (int) pending.size()}, {"data", arr}};
+    }
+
+private:
+    struct View { bool busy = false, prefill = false; int pos = 0, prompt = 0, gen = 0; };
+    ServerContext & ctx;
+    int n;
+    std::vector<std::shared_ptr<SlotJob>> act;
+    std::vector<uint64_t> last_used;
+    uint64_t tick = 0;
+    std::vector<View> view = std::vector<View>(4);
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::shared_ptr<SlotJob>> pending;
+    bool stop = false;
+    std::thread th;
+    std::vector<float> logits;
+    double interleave = 1.0;   // decode time granted per unit of prefill time while both are pending
+    double pf_credit = 0.0;
+    bool in_prefill = false;
+    int prefilling = -1;
+
+    void publish(int s) {
+        std::lock_guard<std::mutex> lk(mu);
+        View & v = view[(size_t) s];
+        const auto & j = act[(size_t) s];
+        if (!j) { v = View{}; return; }
+        v.busy = true; v.prefill = (s == prefilling); v.pos = j->pos; v.prompt = (int) j->prompt.size(); v.gen = j->emitted;
+    }
+    void finish(int s) {
+        auto j = act[(size_t) s];
+        j->decode_ms = ms_since(j->t_dec);
+        act[(size_t) s].reset();
+        last_used[(size_t) s] = ++tick;
+        publish(s);
+        { std::lock_guard<std::mutex> lk(j->mu); j->done = true; }
+        j->cv.notify_all();
+    }
+    // Returns false when the job is finished.
+    bool emit(SlotJob & j, int32_t tok) {
+        j.emitted++;
+        { std::lock_guard<std::mutex> lk(j.mu); j.q.push_back(tok); }
+        j.cv.notify_all();
+        if (tok == TOK_EOS && !j.sp.ignore_eos) { j.hit_eos = true; return false; }
+        if (j.emitted >= j.sp.max_tokens) { j.hit_length = true; return false; }
+        if (j.pos >= ctx.max_ctx - 1) { j.hit_length = true; return false; }
+        return !j.cancel.load();
+    }
+    int32_t sample(SlotJob & j) { return sample_from_logits(logits, j.sp.temperature, j.sp.top_p, j.sp.top_k, j.rng); }
+
+    bool decode_step() {
+        int sl[4], ps[4]; int32_t tk[4], out[4]; int B = 0;
+        for (int s = 0; s < n; ++s) {
+            if (s == prefilling || !act[(size_t) s]) continue;
+            auto & j = *act[(size_t) s];
+            if (j.cancel.load()) { finish(s); continue; }
+            sl[B] = s; ps[B] = j.pos; tk[B] = j.next; ++B;
+        }
+        if (B == 0) return false;
+        const bool solo = (B == 1 && !in_prefill);
+        if (solo) {
+            ctx.engine.select_slot(sl[0]);
+            out[0] = ctx.engine.step_greedy(tk[0], ps[0]);
+        } else {
+            ctx.engine.step_greedy_multi(B, sl, tk, ps, out);
+        }
+        for (int b = 0; b < B; ++b) {
+            SlotJob & j = *act[(size_t) sl[b]];
+            int32_t t = out[b];
+            if (!j.greedy) {
+                if (solo) ctx.engine.compute_last_logits(logits); else ctx.engine.compute_multi_logits(b, logits);
+                t = sample(j);
+            }
+            j.next = t; j.pos++;
+            if (!emit(j, t)) finish(sl[b]); else publish(sl[b]);
+        }
+        return true;
+    }
+    void on_prefill_layer(int il, int chunk) {
+        if (!in_prefill || interleave <= 0.0 || chunk < 64) return;
+        bool others = false;
+        for (int s = 0; s < n; ++s) if (s != prefilling && act[(size_t) s]) { others = true; break; }
+        if (!others) return;
+        // Slice the chunk into groups of layers; after each slice give decode a matching share of time.
+        const int slice = chunk >= 1024 ? 2 : (chunk >= 256 ? 4 : 8);
+        if (il == 0 || il % slice != 0) return;
+        // Estimated GPU cost of this slice (~2,500 prefill tok/s over 40 layers).
+        const double slice_ms = (double) chunk / 2.5 * slice / 40.0;
+        pf_credit += slice_ms * interleave;
+        while (pf_credit >= 12.0) {
+            if (!decode_step()) { pf_credit = 0.0; break; }
+            pf_credit -= 12.0;
+        }
+    }
+    std::shared_ptr<SlotJob> pick_pending() {
+        std::lock_guard<std::mutex> lk(mu);
+        while (!pending.empty() && pending.front()->cancel.load()) {
+            auto j = pending.front(); pending.pop_front();
+            { std::lock_guard<std::mutex> l2(j->mu); j->done = true; }
+            j->cv.notify_all();
+        }
+        if (pending.empty()) return nullptr;
+        // Shortest prompt first, but anything waiting over 30 s goes in arrival order.
+        size_t best = 0;
+        if (ms_since(pending.front()->t_enq) < 30000.0) {
+            for (size_t i = 1; i < pending.size(); ++i) if (pending[i]->prompt.size() < pending[best]->prompt.size()) best = i;
+        }
+        auto j = pending[best];
+        pending.erase(pending.begin() + (long) best);
+        return j;
+    }
+    void admit(const std::shared_ptr<SlotJob> & jp) {
+        SlotJob & j = *jp;
+        int best = -1, best_c = -1;
+        for (int s = 0; s < n; ++s) {
+            if (act[(size_t) s]) continue;
+            const int c = ctx.use_prefix_cache ? ctx.engine.slot_cached_prefix(s, j.prompt.data(), (int) j.prompt.size()) : 0;
+            if (best < 0 || c > best_c || (c == best_c && last_used[(size_t) s] < last_used[(size_t) best])) { best = s; best_c = c; }
+        }
+        j.slot = best;
+        act[(size_t) best] = jp;
+        prefilling = best;
+        j.pos = (int) j.prompt.size();
+        publish(best);
+        ctx.engine.select_slot(best);
+        auto t0 = ms_clk::now();
+        in_prefill = true; pf_credit = 0.0;
+        int32_t t;
+        if (ctx.use_prefix_cache) t = ctx.engine.prefill_cached(j.prompt.data(), (int) j.prompt.size(), &j.cached);
+        else { ctx.engine.reset(); t = ctx.engine.prefill_batch(j.prompt.data(), (int) j.prompt.size(), 0); }
+        in_prefill = false;
+        if (!j.greedy) { ctx.engine.compute_last_logits(logits); t = sample(j); }
+        j.prompt_ms = ms_since(t0);
+        prefilling = -1;
+        j.next = t;
+        j.t_dec = ms_clk::now();
+        if (!emit(j, t)) finish(best); else publish(best);
+    }
+    void loop() {
+        for (;;) {
+            int busy = 0;
+            for (int s = 0; s < n; ++s) if (act[(size_t) s]) ++busy;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                if (stop) break;
+                if (busy == 0 && pending.empty()) { cv.wait(lk, [&] { return stop || !pending.empty(); }); if (stop) break; }
+            }
+            if (busy < n) {
+                auto j = pick_pending();
+                if (j) { admit(j); continue; }
+            }
+            decode_step();
+        }
+        for (int s = 0; s < n; ++s) if (act[(size_t) s]) finish(s);
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto & j : pending) { { std::lock_guard<std::mutex> l2(j->mu); j->done = true; } j->cv.notify_all(); }
+        pending.clear();
+    }
 };
 
 template <typename Fn>
+static GenMetrics run_generation_multi(ServerContext & ctx, const std::vector<int32_t> & prompt_toks,
+                                       const SamplingParams & sp, Fn && on_token, const std::function<bool()> & gone) {
+    auto j = std::make_shared<SlotJob>();
+    j->prompt = prompt_toks;
+    j->sp = sp;
+    j->greedy = (sp.temperature <= 0.0f);
+    j->rng.seed(sp.has_seed ? sp.seed : std::random_device{}());
+    ctx.sched->submit(j);
+    GenMetrics gm;
+    gm.prompt_tokens = (int) prompt_toks.size();
+    bool consuming = true;
+    std::vector<int32_t> buf;
+    for (;;) {
+        bool done;
+        {
+            std::unique_lock<std::mutex> lk(j->mu);
+            if (!j->cv.wait_for(lk, std::chrono::milliseconds(500), [&] { return j->done || !j->q.empty(); })) {
+                if (gone && gone()) j->cancel.store(true);
+                continue;
+            }
+            buf.swap(j->q);
+            done = j->done;
+        }
+        for (int32_t tok : buf) {
+            if (!consuming) break;
+            gm.completion_tokens++;
+            if (sp.return_token_ids) gm.token_ids.push_back(tok);
+            if (tok == TOK_EOS && !sp.ignore_eos) { gm.hit_eos = true; consuming = false; break; }
+            if (!on_token(tok)) { consuming = false; j->cancel.store(true); break; }
+        }
+        buf.clear();
+        if (done) break;
+        if (gone && gone()) { consuming = false; j->cancel.store(true); }
+    }
+    gm.slot = j->slot;
+    gm.cached_tokens = j->cached;
+    gm.prompt_ms = j->prompt_ms;
+    gm.decode_ms = j->decode_ms;
+    gm.hit_length = j->hit_length && !j->cancel.load();
+    return gm;
+}
+
+template <typename Fn>
 static GenMetrics run_generation(ServerContext & ctx, const std::vector<int32_t> & prompt_toks,
-                                 const SamplingParams & sp, Fn && on_token) {
+                                 const SamplingParams & sp, Fn && on_token, const std::function<bool()> & gone = nullptr) {
+    if (ctx.sched) return run_generation_multi(ctx, prompt_toks, sp, on_token, gone);
     GenMetrics gm;
     gm.prompt_tokens = (int) prompt_toks.size();
     const bool greedy = (sp.temperature <= 0.0f);
@@ -669,7 +943,8 @@ static GenMetrics run_generation(ServerContext & ctx, const std::vector<int32_t>
     int pos = (int) prompt_toks.size();
     auto emit = [&](int32_t tok) -> bool {
         gm.completion_tokens++;
-        if (tok == TOK_EOS) {
+        if (sp.return_token_ids) gm.token_ids.push_back(tok);
+        if (tok == TOK_EOS && !sp.ignore_eos) {
             gm.hit_eos = true;
             return false;
         }
@@ -741,6 +1016,7 @@ static void print_usage() {
         "  --gpus <g0,g1>       CUDA device indices (default: 0,1)\n"
         "  --max-ctx <N>        Maximum context length (default: 65536)\n"
         "  --kv-gpu <id>        Optional 3rd GPU holding KV + indexer caches (default: -1 = 2-GPU mode)\n"
+        "  --slots <N>          Concurrent request slots 1..4, each --max-ctx long (default: 1; >1 needs --kv-gpu, disables MTP)\n"
         "  --draft-k <K>        MTP draft depth 1..3 (default: 3)\n"
         "  --host <addr>        Bind host (default: 127.0.0.1)\n"
         "  --port <port>        Bind port (default: 8099)\n"
@@ -773,6 +1049,7 @@ int main(int argc, char ** argv) {
         }
         else if (std::strcmp(argv[i], "--kv-gpu") == 0 && i + 1 < argc) kv_gpu = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) ctx.max_ctx = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--slots") == 0 && i + 1 < argc) ctx.n_slots = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--draft-k") == 0 && i + 1 < argc) ctx.draft_k = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = std::atoi(argv[++i]);
@@ -782,6 +1059,12 @@ int main(int argc, char ** argv) {
         else { std::fprintf(stderr, "Unknown arg: %s\n", argv[i]); print_usage(); return 1; }
     }
 
+    if (ctx.n_slots < 1 || ctx.n_slots > 4) { std::fprintf(stderr, "--slots must be in 1..4\n"); return 1; }
+    if (ctx.n_slots > 1) {
+        if (kv_gpu < 0) { std::fprintf(stderr, "--slots > 1 requires --kv-gpu\n"); return 1; }
+        if (ctx.use_mtp) std::fprintf(stderr, "[nemochonk-server] --slots %d: MTP is not supported with multiple slots yet; disabling MTP\n", ctx.n_slots);
+        ctx.use_mtp = false;
+    }
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::setvbuf(stderr, nullptr, _IOLBF, 0);
 
@@ -806,6 +1089,14 @@ int main(int argc, char ** argv) {
                 load_s, ctx.engine.p2p_enabled() ? "ON" : "HOST-FALLBACK", use_graph ? "ON" : "OFF");
 
     ctx.engine.enable_prefix_cache(ctx.use_prefix_cache, ctx.prefix_cache_stride);
+    if (ctx.n_slots > 1) {
+        if (!ctx.engine.init_slots(ctx.n_slots, err)) {
+            std::fprintf(stderr, "[nemochonk-server] Multi-slot init failed: %s\n", err.c_str());
+            llama_vocab_free(ctx.vocab);
+            return 1;
+        }
+        std::printf("[nemochonk-server] Multi-slot serving: %d slots x %d ctx\n", ctx.n_slots, ctx.max_ctx);
+    }
     if (ctx.use_mtp) {
         auto tm0 = std::chrono::steady_clock::now();
         if (!ctx.engine.load_mtp(mtp_path, err)) {
@@ -828,6 +1119,9 @@ int main(int argc, char ** argv) {
                     free_b / (1024.0 * 1024.0 * 1024.0));
     }
 
+    std::unique_ptr<SlotScheduler> sched_owner;
+    if (ctx.n_slots > 1) { sched_owner = std::make_unique<SlotScheduler>(ctx); ctx.sched = sched_owner.get(); }
+
     httplib::Server svr;
     g_svr = &svr;
     std::signal(SIGINT, handle_signal);
@@ -849,6 +1143,18 @@ int main(int argc, char ** argv) {
             {"prefix_cache", ctx.use_prefix_cache},
             {"p2p", ctx.engine.p2p_enabled()}
         };
+        if (ctx.sched) {
+            json st = ctx.sched->status();
+            body["slots"] = ctx.n_slots;
+            body["busy_slots"] = st["busy"];
+            body["queued"] = st["queued"];
+        }
+        res.set_content(body.dump(), "application/json");
+    });
+
+    svr.Get("/slots", [&](const httplib::Request &, httplib::Response & res) {
+        add_cors_headers(res);
+        json body = ctx.sched ? ctx.sched->status() : json{{"slots", 1}, {"busy", 0}, {"queued", 0}, {"data", json::array()}};
         res.set_content(body.dump(), "application/json");
     });
 
@@ -930,7 +1236,8 @@ int main(int argc, char ** argv) {
 
             GenMetrics gm;
             {
-                std::lock_guard<std::mutex> lk(ctx.engine_mtx);
+                std::unique_lock<std::mutex> lk(ctx.engine_mtx, std::defer_lock);
+                if (!ctx.sched) lk.lock();
                 gm = run_generation(ctx, prompt_toks, sp, [&](int32_t tok) -> bool {
                     if (tok == TOK_THINK_OPEN) {
                         st = ST_THINK;
@@ -980,7 +1287,7 @@ int main(int argc, char ** argv) {
                         }
                     }
                     return true;
-                });
+                }, [&hreq] { return hreq.is_connection_closed(); });
             }
 
             if (in_tc && !cur_tc.name.empty()) {
@@ -1052,6 +1359,8 @@ int main(int argc, char ** argv) {
                     {"predicted_per_second", tg_tps}
                 }}
             };
+            if (gm.slot >= 0) resp["timings"]["slot"] = gm.slot;
+            if (sp.return_token_ids) resp["token_ids"] = gm.token_ids;
             hres.set_content(resp.dump(), "application/json");
             return;
         }
@@ -1109,7 +1418,8 @@ int main(int argc, char ** argv) {
 
                 GenMetrics gm;
                 {
-                    std::lock_guard<std::mutex> lk(ctx.engine_mtx);
+                    std::unique_lock<std::mutex> lk(ctx.engine_mtx, std::defer_lock);
+                    if (!ctx.sched) lk.lock();
                     gm = run_generation(ctx, prompt_toks, sp, [&](int32_t tok) -> bool {
                         if (tok == TOK_THINK_OPEN) {
                             st = ST_THINK;
@@ -1213,7 +1523,7 @@ int main(int argc, char ** argv) {
                             }
                         }
                         return true;
-                    });
+                    }, [&sink] { return !sink.is_writable(); });
                 }
 
                 if (!client_gone) {
@@ -1343,7 +1653,8 @@ int main(int argc, char ** argv) {
             bool hit_stop = false;
             GenMetrics gm;
             {
-                std::lock_guard<std::mutex> lk(ctx.engine_mtx);
+                std::unique_lock<std::mutex> lk(ctx.engine_mtx, std::defer_lock);
+                if (!ctx.sched) lk.lock();
                 gm = run_generation(ctx, prompt_toks, sp, [&](int32_t tok) -> bool {
                     text += ctx.token_to_piece(tok, false);
                     if (!sp.stop.empty()) {
@@ -1355,7 +1666,7 @@ int main(int argc, char ** argv) {
                         }
                     }
                     return true;
-                });
+                }, [&hreq] { return hreq.is_connection_closed(); });
             }
             std::string finish_reason = (gm.hit_length && !hit_stop && !gm.hit_eos) ? "length" : "stop";
             json resp = {
@@ -1378,6 +1689,11 @@ int main(int argc, char ** argv) {
                     {"total_tokens", gm.prompt_tokens + gm.completion_tokens}
                 }}
             };
+            if (sp.return_token_ids) {
+                resp["token_ids"] = gm.token_ids;
+                resp["timings"] = {{"prompt_n", gm.prompt_tokens}, {"prompt_ms", gm.prompt_ms}, {"predicted_n", gm.completion_tokens},
+                                   {"predicted_ms", gm.decode_ms}, {"slot", gm.slot}};
+            }
             hres.set_content(resp.dump(), "application/json");
             return;
         }
@@ -1406,7 +1722,8 @@ int main(int argc, char ** argv) {
                 bool hit_stop = false, client_gone = false;
                 GenMetrics gm;
                 {
-                    std::lock_guard<std::mutex> lk(ctx.engine_mtx);
+                    std::unique_lock<std::mutex> lk(ctx.engine_mtx, std::defer_lock);
+                    if (!ctx.sched) lk.lock();
                     gm = run_generation(ctx, prompt_toks, sp, [&](int32_t tok) -> bool {
                         utf8_buf += ctx.token_to_piece(tok, false);
                         std::string valid = pop_valid_utf8(utf8_buf, false);
@@ -1432,7 +1749,7 @@ int main(int argc, char ** argv) {
                             }
                         }
                         return true;
-                    });
+                    }, [&sink] { return !sink.is_writable(); });
                 }
                 if (!client_gone) {
                     std::string rem = pop_valid_utf8(utf8_buf, true);
