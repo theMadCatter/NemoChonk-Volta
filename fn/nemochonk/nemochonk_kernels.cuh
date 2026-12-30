@@ -299,4 +299,27 @@ void launch_nope_mqa_decode_splitkv(
         const float * Q, const half * k_cache, const half * v_cache,
         const int32_t * top_pos, float * out, float * partial, int n_head_local, int n_attend, cudaStream_t stream);
 
+
+// Multi-slot greedy decode: up to 4 independent sequences, one row each. Every row runs the same
+// per-row arithmetic as the single-sequence decode kernels above.
+constexpr int MS_MAX_ROWS = 4;
+struct MsGdpRows {
+    float * conv[MS_MAX_ROWS];
+    float * ssm[MS_MAX_ROWS];
+};
+struct MsKvRows {
+    half * k[MS_MAX_ROWS];
+    half * v[MS_MAX_ROWS];
+    half * ik[MS_MAX_ROWS];
+    int pos[MS_MAX_ROWS];
+};
+void launch_ms_gdp_decode(const float * proj_batch, MsGdpRows rows, const float * conv_w, float * mixed_batch,
+                          const float * dt_bias, const float * ssm_a, const float * ssm_norm, float * out_batch,
+                          int B, int n_heads, float rms_eps, cudaStream_t stream);
+void launch_ms_kv_append(const float * dsa_proj_batch, const float * idx_k_batch, MsKvRows rows, int B, cudaStream_t stream);
+void launch_ms_indexer_scores(const float * q_batch, const float * w_batch, MsKvRows rows, float * scores_batch,
+                              int B, int max_ctx, int top_k, cudaStream_t stream);
+void launch_ms_mqa_decode(const float * dsa_proj_batch, MsKvRows rows, const int32_t * topk_batch, float * out_batch,
+                          int B, int n_head_local, int top_k, cudaStream_t stream);
+
 } // namespace fn::nemochonk

@@ -5,6 +5,7 @@
 
 #include "fn/nemochonk/nemochonk_types.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -70,6 +71,23 @@ public:
     void set_adaptive_mtp(bool on);
     void reset_mtp_stats();
     MtpStats mtp_stats() const;
+
+    // ---- Multi-slot serving (3-GPU layout with --kv-gpu, no MTP) ----
+    // Allocate n-1 extra sequence slots (each max_ctx long) plus private decode scratch. n in 1..4.
+    bool init_slots(int n, std::string & err);
+    int  n_slots() const;
+    // Bind slot s to the single-sequence API (reset, prefill_*, step_greedy).
+    void select_slot(int s);
+    int  active_slot() const;
+    // Length of the prompt prefix slot s could reuse from its prefix cache.
+    int  slot_cached_prefix(int s, const int32_t * tokens, int n_tokens) const;
+    // One joint greedy decode step over B (1..4) distinct slots. Row b feeds tokens[b] at pos[b] on slots[b]
+    // and receives the greedy next token in out[b]. Uses only private scratch, so it may run from the prefill hook.
+    void step_greedy_multi(int B, const int * slots, const int32_t * tokens, const int * pos, int32_t * out);
+    // Full-vocab logits for row b of the last step_greedy_multi call.
+    void compute_multi_logits(int b, std::vector<float> & out_logits);
+    // Called on the engine thread before each trunk layer of prefill_batch (il in 0..n_layer-1).
+    void set_prefill_hook(std::function<void(int il, int chunk_tokens)> hook);
 
     const NemochonkConfig & config() const;
     bool p2p_enabled() const;

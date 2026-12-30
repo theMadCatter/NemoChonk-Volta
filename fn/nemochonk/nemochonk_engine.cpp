@@ -773,6 +773,7 @@ struct NemochonkEngine::Impl {
     cudaEvent_t ev_a = nullptr, ev_b = nullptr;
 
     ~Impl() {
+        if (ms_host) cudaFreeHost(ms_host);
         if (ev_a) { cudaSetDevice(cards[0].dev_id); cudaEventDestroy(ev_a); cudaEventDestroy(ev_b); }
         kv.free_all();
         cards[0].free_all();
@@ -1218,6 +1219,204 @@ struct NemochonkEngine::Impl {
             prof_mark(ms_lm_head);
             return (v1 > v0 || (v1 == v0 && id1 < id0)) ? id1 : id0;
         }
+    }
+
+    // ---- multi-slot state ----
+    struct SlotState {
+        std::vector<LayerState> states[2];
+        std::vector<half *> k, v, ik;
+        std::vector<int32_t> cached_tokens;
+        std::vector<RecurrentCheckpoint> checkpoints;
+        std::vector<int32_t> tok_hist;
+    };
+    struct MsCard {
+        int32_t * args = nullptr;
+        float * streams, * cur, * shortcut, * ar, * gdp_proj, * mixed, * gdp_out;
+        float * dsa, * mqa_out, * idx_k, * idx_q_in, * idx_q, * idx_proj, * ffn_hid;
+        float * moe_logits, * moe_w, * moe_lat, * sort_w, * partials, * sh_hid;
+        int32_t * moe_ids, * exp_off, * sort_tok, * sort_slot, * act_exps, * n_act;
+        BlockQ8_1 * qx, * moe_qx, * moe_qh;
+        float * h_out, * arg_bvals, * arg_vals;
+        int32_t * arg_bids, * arg_ids;
+        uint32_t * ring, * greedy;
+    };
+    struct MsKv {
+        float * dsa[2], * mqa_out[2], * idx_k, * idx_q, * idx_proj, * scores;
+        int32_t * topk, * pos;
+        uint32_t * topk_scratch;
+    };
+    std::vector<SlotState> slots;
+    int cur_slot = 0;
+    MsCard ms[2];
+    MsKv mskv;
+    int ms_ring = 0;
+    int32_t * ms_host = nullptr; // pinned: [0..3] tokens, [4..7] pos, [8..11] out
+    std::function<void(int, int)> prefill_hook;
+    bool in_hook = false;
+
+    void bind_slot(int s) {
+        if (s == cur_slot || slots.empty()) return;
+        SlotState & o = slots[(size_t) cur_slot];
+        o.cached_tokens.swap(cached_tokens);
+        o.checkpoints.swap(checkpoints);
+        o.tok_hist.swap(tok_hist);
+        SlotState & n = slots[(size_t) s];
+        cached_tokens.swap(n.cached_tokens);
+        checkpoints.swap(n.checkpoints);
+        tok_hist.swap(n.tok_hist);
+        for (int r = 0; r < 2; ++r) cards[r].states = n.states[r];
+        kv.k_cache = n.k; kv.v_cache = n.v; kv.idx_k_cache = n.ik;
+        cur_slot = s;
+    }
+    void ms_reduce(int n) {
+        const size_t off = (size_t) ms_ring * (4 * 3840);
+        ms_ring = (ms_ring + 1) & 3;
+        cudaSetDevice(cards[0].dev_id);
+        launch_p2p_allreduce_sum_f32(ms[0].ar, ms[1].ring + off, ms[0].ring + off, n, cards[0].stream);
+        cudaSetDevice(cards[1].dev_id);
+        launch_p2p_allreduce_sum_f32(ms[1].ar, ms[0].ring + off, ms[1].ring + off, n, cards[1].stream);
+    }
+    void enqueue_ms_body(int B, const int * sl, const int * pos) {
+        const auto & c = cfg;
+        const int D = c.n_embd, D_lat = c.moe_latent_size, V_half = c.n_vocab / 2, TK = c.indexer_top_k;
+        bool any_sparse = false;
+        for (int b = 0; b < B; ++b) if (pos[b] + 1 > TK) any_sparse = true;
+        auto gemm = [B](CardContext & cc, MsCard & m, const RepackedQ8_0 & W, const float * x, float * y, int N, int K, float clamp = 0.0f, bool accum = false) {
+            launch_quant_q8_1_rows(x, m.qx, B, K, cc.stream);
+            launch_q8_0_repacked_gemm_rows_preq_f32(W.qs2, W.d, m.qx, y, B, N, K, clamp, accum, cc.stream);
+        };
+        for (int r = 0; r < 2; ++r) {
+            auto & cc = cards[r]; auto & m = ms[r];
+            cudaSetDevice(cc.dev_id);
+            launch_q8_0_embed_lookup_batch(cc.tok_embd, m.args, m.cur, B, D, cc.stream);
+            launch_hc_init_streams_batch(m.cur, m.streams, B, D, cc.stream);
+        }
+        for (int il = 0; il < c.n_layer; ++il) {
+            const LayerKind kind = c.layer_kind[il];
+            const bool is_gdp = (kind != LayerKind::DSA_MOE);
+            const bool is_moe = (kind == LayerKind::DSA_MOE || kind == LayerKind::GDP_MOE);
+            for (int r = 0; r < 2; ++r) {
+                auto & cc = cards[r]; auto & m = ms[r];
+                const auto & lw = cc.layers[il];
+                cudaSetDevice(cc.dev_id);
+                launch_hc_read_rmsnorm_batch(m.streams, lw.hc_attn_read, lw.attn_norm, m.cur, B, D, c.rms_eps, cc.stream);
+                if (is_moe) launch_hc_read_rmsnorm_batch(m.streams, lw.hc_moe_read, lw.ffn_pre_exp_norm, m.shortcut, B, D, c.rms_eps, cc.stream);
+                if (is_gdp) {
+                    gemm(cc, m, lw.gdp_w_qkvgab, m.cur, m.gdp_proj, 9264, D);
+                    MsGdpRows rows{};
+                    for (int b = 0; b < B; ++b) {
+                        const LayerState & ls = slots[(size_t) sl[b]].states[r][(size_t) il];
+                        rows.conv[b] = ls.conv_state; rows.ssm[b] = ls.ssm_state;
+                    }
+                    launch_ms_gdp_decode(m.gdp_proj, rows, lw.gdp_conv_w, m.mixed, lw.gdp_dt_b, lw.gdp_a, lw.gdp_norm, m.gdp_out, B, 12, c.rms_eps, cc.stream);
+                    gemm(cc, m, lw.gdp_wo, m.gdp_out, m.ar, D, 768);
+                } else {
+                    gemm(cc, m, lw.mqa_w_qkvi, m.cur, m.dsa, 2688, D);
+                    if (r == 0) {
+                        launch_layernorm_strided_batch(m.dsa, 2688, 2560, lw.idx_k_norm_w, lw.idx_k_norm_b, m.idx_k, B, 128, c.ln_eps, cc.stream);
+                        if (any_sparse) {
+                            launch_layernorm_batch(m.cur, lw.idx_q_norm_w, lw.idx_q_norm_b, m.idx_q_in, B, D, c.ln_eps, cc.stream);
+                            gemm(cc, m, lw.idx_q_b, m.idx_q_in, m.idx_q, 512, D);
+                            for (int b = 0; b < B; ++b) {
+                                if (pos[b] + 1 <= TK) continue;
+                                launch_moe_route_f32(lw.idx_proj, m.cur + (size_t) b * D, nullptr, m.idx_proj + (size_t) b * 4,
+                                                     m.moe_ids, m.moe_w, D, 4, 1, 1.0f, false, cc.stream);
+                            }
+                        }
+                    }
+                    cudaEventRecord(kv.ev_c_ready[r], cc.stream);
+                }
+            }
+            if (!is_gdp) {
+                MsKvRows rows{};
+                for (int b = 0; b < B; ++b) {
+                    const SlotState & ss = slots[(size_t) sl[b]];
+                    rows.k[b] = ss.k[(size_t) il]; rows.v[b] = ss.v[(size_t) il]; rows.ik[b] = ss.ik[(size_t) il]; rows.pos[b] = pos[b];
+                }
+                cudaSetDevice(kv.dev_id);
+                cudaStreamWaitEvent(kv.stream, kv.ev_c_ready[0], 0);
+                cudaStreamWaitEvent(kv.stream, kv.ev_c_ready[1], 0);
+                for (int r = 0; r < 2; ++r)
+                    cudaMemcpyPeerAsync(mskv.dsa[r], kv.dev_id, ms[r].dsa, cards[r].dev_id, (size_t) B * 2688 * sizeof(float), kv.stream);
+                cudaMemcpyPeerAsync(mskv.idx_k, kv.dev_id, ms[0].idx_k, cards[0].dev_id, (size_t) B * 128 * sizeof(float), kv.stream);
+                launch_ms_kv_append(mskv.dsa[0], mskv.idx_k, rows, B, kv.stream);
+                if (any_sparse) {
+                    cudaMemcpyPeerAsync(mskv.idx_q, kv.dev_id, ms[0].idx_q, cards[0].dev_id, (size_t) B * 512 * sizeof(float), kv.stream);
+                    cudaMemcpyPeerAsync(mskv.idx_proj, kv.dev_id, ms[0].idx_proj, cards[0].dev_id, (size_t) B * 4 * sizeof(float), kv.stream);
+                    launch_ms_indexer_scores(mskv.idx_q, mskv.idx_proj, rows, mskv.scores, B, max_ctx, TK, kv.stream);
+                    launch_indexer_topk_mblk_dev(mskv.scores, mskv.topk, mskv.pos, mskv.topk_scratch, B, max_ctx, TK, -1, 1, kv.stream);
+                }
+                for (int r = 0; r < 2; ++r) launch_ms_mqa_decode(mskv.dsa[r], rows, mskv.topk, mskv.mqa_out[r], B, 8, TK, kv.stream);
+                for (int r = 0; r < 2; ++r)
+                    cudaMemcpyPeerAsync(ms[r].mqa_out, cards[r].dev_id, mskv.mqa_out[r], kv.dev_id, (size_t) B * 2048 * sizeof(float), kv.stream);
+                cudaEventRecord(kv.ev_kv_done, kv.stream);
+                for (int r = 0; r < 2; ++r) {
+                    auto & cc = cards[r]; auto & m = ms[r];
+                    cudaSetDevice(cc.dev_id);
+                    cudaStreamWaitEvent(cc.stream, kv.ev_kv_done, 0);
+                    gemm(cc, m, cc.layers[il].mqa_wo, m.mqa_out, m.ar, D, 2048);
+                }
+            }
+            ms_reduce(B * D);
+            for (int r = 0; r < 2; ++r) {
+                auto & cc = cards[r]; auto & m = ms[r]; const auto & lw = cc.layers[il];
+                cudaSetDevice(cc.dev_id);
+                launch_hc_write_batch(m.streams, lw.hc_attn_mix, lw.hc_attn_write, m.ar, B, D, cc.stream);
+            }
+            if (kind == LayerKind::GDP_ONLY) continue;
+            if (kind == LayerKind::GDP_DENSE) {
+                for (int r = 0; r < 2; ++r) {
+                    auto & cc = cards[r]; auto & m = ms[r]; const auto & lw = cc.layers[il];
+                    cudaSetDevice(cc.dev_id);
+                    launch_hc_read_rmsnorm_batch(m.streams, lw.hc_ffn_read, lw.ffn_norm, m.cur, B, D, c.rms_eps, cc.stream);
+                    gemm(cc, m, lw.ffn_up, m.cur, m.ffn_hid, 6144, D, c.relu_clamp);
+                    gemm(cc, m, lw.ffn_down, m.ffn_hid, m.ar, D, 6144);
+                }
+                ms_reduce(B * D);
+                for (int r = 0; r < 2; ++r) {
+                    auto & cc = cards[r]; auto & m = ms[r]; const auto & lw = cc.layers[il];
+                    cudaSetDevice(cc.dev_id);
+                    launch_hc_write_batch(m.streams, lw.hc_ffn_mix, lw.hc_ffn_write, m.ar, B, D, cc.stream);
+                }
+            } else {
+                const size_t lat_elems = (size_t) B * D_lat;
+                for (int r = 0; r < 2; ++r) {
+                    auto & cc = cards[r]; auto & m = ms[r]; const auto & lw = cc.layers[il];
+                    cudaSetDevice(cc.dev_id);
+                    launch_hc_read_rmsnorm_batch(m.streams, lw.hc_ffn_read, lw.ffn_norm, m.cur, B, D, c.rms_eps, cc.stream);
+                    launch_moe_route4_f16(lw.moe_gate_inp_f16, m.shortcut, lw.moe_exp_bias, m.moe_logits, m.moe_ids, m.moe_w,
+                                          D, c.n_expert, c.n_expert_used, c.expert_weights_scale, c.router_bias_on_logits, cc.stream);
+                    launch_moe_group_by_expert(m.moe_ids, m.moe_w, m.exp_off, m.sort_tok, m.sort_slot, m.sort_w, m.act_exps, m.n_act,
+                                               B, c.n_expert_used, c.n_expert, cc.stream);
+                    gemm(cc, m, lw.moe_lat_down, m.shortcut, m.moe_lat, D_lat, D);
+                    launch_mxfp4_grouped_moe_rows(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e, m.moe_lat,
+                                                  m.exp_off, m.sort_tok, m.sort_slot, m.sort_w, m.moe_qx, m.moe_qh,
+                                                  m.partials, m.ar, B, c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream);
+                    gemm(cc, m, lw.moe_sh_up, m.cur, m.sh_hid, 2048, D, c.relu_clamp);
+                    gemm(cc, m, lw.moe_sh_down, m.sh_hid, m.ar + lat_elems, D, 2048);
+                }
+                ms_reduce(B * (D_lat + D));
+                for (int r = 0; r < 2; ++r) {
+                    auto & cc = cards[r]; auto & m = ms[r]; const auto & lw = cc.layers[il];
+                    cudaSetDevice(cc.dev_id);
+                    launch_rmsnorm_batch(m.ar, lw.ffn_routed_norm, m.moe_lat, B, D_lat, c.rms_eps, cc.stream);
+                    gemm(cc, m, lw.moe_lat_up, m.moe_lat, m.ar + lat_elems, D, D_lat, 0.0f, true);
+                    launch_hc_write_batch(m.streams, lw.hc_ffn_mix, lw.hc_ffn_write, m.ar + lat_elems, B, D, cc.stream);
+                }
+            }
+        }
+        for (int r = 0; r < 2; ++r) {
+            auto & cc = cards[r]; auto & m = ms[r];
+            cudaSetDevice(cc.dev_id);
+            launch_hc_read_rmsnorm_batch(m.streams, cc.hc_head_read, cc.output_norm, m.h_out, B, D, c.rms_eps, cc.stream);
+            launch_quant_q8_1_batch4(m.h_out, m.qx, D, cc.stream);
+            launch_q8_0_repacked_vocab_argmax4_preq(cc.output_local.qs2, cc.output_local.d, m.qx,
+                                                    m.arg_bvals, m.arg_bids, m.arg_vals, m.arg_ids, V_half, D, r * V_half, cc.stream);
+        }
+        cudaSetDevice(cards[0].dev_id);
+        launch_p2p_greedy_sync4(ms[0].arg_vals, ms[0].arg_ids, ms[1].greedy, ms[0].greedy, cards[0].stream);
+        cudaSetDevice(cards[1].dev_id);
+        launch_p2p_greedy_sync4(ms[1].arg_vals, ms[1].arg_ids, ms[0].greedy, ms[1].greedy, cards[1].stream);
     }
 
     bool sparse_graph_failed = false;
@@ -2285,6 +2484,7 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
 
         // 2. 40 trunk layers in TP=2 batched Tensor-Core mode
         for (int il = 0; il < c.n_layer; ++il) {
+            if (impl_->prefill_hook) { impl_->in_hook = true; impl_->prefill_hook(il, B); impl_->in_hook = false; }
             const LayerKind kind = c.layer_kind[il];
             const bool is_gdp = (kind != LayerKind::DSA_MOE);
             const bool is_moe = (kind == LayerKind::DSA_MOE || kind == LayerKind::GDP_MOE);
@@ -3262,5 +3462,143 @@ long NemochonkEngine::prompt_lookup_hits() const { return impl_->pld_hits; }
 void NemochonkEngine::set_overlap_allreduce(bool on) { impl_->overlap_ar = on; }
 void NemochonkEngine::set_splitkv(bool on) { nemochonk_set_splitkv(on); }
 void NemochonkEngine::set_adaptive_mtp(bool on) { impl_->adapt_on = on; impl_->adapt_k = 3; impl_->adapt_probe = 0; }
+
+
+bool NemochonkEngine::init_slots(int n, std::string & err) {
+    auto & I = *impl_;
+    if (n < 1 || n > MS_MAX_ROWS) { err = "slots must be in 1..4"; return false; }
+    if (n == 1) return true;
+    if (!I.use_kv_gpu || !I.use_p2p) { err = "multi-slot serving requires --kv-gpu and P2P between the TP cards"; return false; }
+    if (I.cards[0].has_mtp) { err = "multi-slot serving does not support MTP yet"; return false; }
+    if (!I.slots.empty()) { err = "slots already initialised"; return false; }
+    g_alloc_fail = AllocFailState{};
+    const auto & c = I.cfg;
+    const int D = c.n_embd, L = c.moe_latent_size, R = MS_MAX_ROWS, NE = c.n_expert, U = c.n_expert_used;
+    I.slots.resize((size_t) n);
+    auto & s0 = I.slots[0];
+    for (int r = 0; r < 2; ++r) s0.states[r] = I.cards[r].states;
+    s0.k = I.kv.k_cache; s0.v = I.kv.v_cache; s0.ik = I.kv.idx_k_cache;
+    for (int s = 1; s < n; ++s) {
+        auto & ss = I.slots[(size_t) s];
+        for (int r = 0; r < 2; ++r) {
+            auto & cc = I.cards[r];
+            ENGINE_CUDA_CHECK(cudaSetDevice(cc.dev_id));
+            ss.states[r].assign((size_t) c.n_layer, LayerState{});
+            for (int il = 0; il < c.n_layer; ++il) {
+                if (c.layer_kind[il] == LayerKind::DSA_MOE) continue;
+                auto & ls = ss.states[r][(size_t) il];
+                ls.conv_state = cc.alloc<float>(8448 * 3);
+                ls.ssm_state  = cc.alloc<float>(12 * 64 * 128);
+                if (ls.conv_state) cudaMemsetAsync(ls.conv_state, 0, 8448 * 3 * sizeof(float), cc.stream);
+                if (ls.ssm_state)  cudaMemsetAsync(ls.ssm_state, 0, 12 * 64 * 128 * sizeof(float), cc.stream);
+            }
+        }
+        ENGINE_CUDA_CHECK(cudaSetDevice(I.kv.dev_id));
+        ss.k.assign((size_t) c.n_layer, nullptr); ss.v = ss.k; ss.ik = ss.k;
+        for (int il = 0; il < c.n_layer; ++il) {
+            if (c.layer_kind[il] != LayerKind::DSA_MOE) continue;
+            ss.k[(size_t) il]  = I.kv.alloc<half>((size_t) I.max_ctx * 256);
+            ss.v[(size_t) il]  = I.kv.alloc<half>((size_t) I.max_ctx * 256);
+            ss.ik[(size_t) il] = I.kv.alloc<half>((size_t) I.max_ctx * 128);
+        }
+    }
+    for (int r = 0; r < 2; ++r) {
+        auto & cc = I.cards[r]; auto & m = I.ms[r];
+        ENGINE_CUDA_CHECK(cudaSetDevice(cc.dev_id));
+        auto f = [&](size_t per_row) { float * p = cc.alloc<float>(per_row * R); if (p) cudaMemsetAsync(p, 0, per_row * R * sizeof(float), cc.stream); return p; };
+        auto i32 = [&](size_t cnt) { int32_t * p = cc.alloc<int32_t>(cnt); if (p) cudaMemsetAsync(p, 0, cnt * sizeof(int32_t), cc.stream); return p; };
+        m.args = i32(R);
+        m.streams = f(3 * D); m.cur = f(D); m.shortcut = f(D); m.ar = f(L + D);
+        m.gdp_proj = f(9264); m.mixed = f(8448); m.gdp_out = f(768);
+        m.dsa = f(2688); m.mqa_out = f(2048); m.idx_k = f(128); m.idx_q_in = f(D); m.idx_q = f(512); m.idx_proj = f(4);
+        m.ffn_hid = f(6144); m.moe_logits = f(NE); m.moe_w = f(U); m.moe_lat = f(L); m.sort_w = f(U);
+        m.partials = f((size_t) U * L); m.sh_hid = f(2048);
+        m.moe_ids = i32(R * U); m.exp_off = i32(NE + 1); m.sort_tok = i32(R * U); m.sort_slot = i32(R * U);
+        m.act_exps = i32(NE); m.n_act = i32(1);
+        m.qx = cc.alloc<BlockQ8_1>(R * 192);
+        m.moe_qx = cc.alloc<BlockQ8_1>(R * (L / 32));
+        m.moe_qh = cc.alloc<BlockQ8_1>(R * U * 64);
+        m.h_out = f(D); m.arg_bvals = f(512); m.arg_vals = f(1);
+        m.arg_bids = i32(R * 512); m.arg_ids = i32(R);
+        m.ring = cc.alloc<uint32_t>((size_t) 4 * 4 * 3840);
+        m.greedy = cc.alloc<uint32_t>(8);
+        if (m.ring) launch_p2p_sentinel_init(m.ring, 4 * 4 * 3840, cc.stream);
+        if (m.greedy) launch_p2p_sentinel_init(m.greedy, 8, cc.stream);
+        ENGINE_CUDA_CHECK(cudaStreamSynchronize(cc.stream));
+    }
+    auto & kv = I.kv; auto & k = I.mskv;
+    ENGINE_CUDA_CHECK(cudaSetDevice(kv.dev_id));
+    for (int r = 0; r < 2; ++r) { k.dsa[r] = kv.alloc<float>(R * 2688); k.mqa_out[r] = kv.alloc<float>(R * 2048); }
+    k.idx_k = kv.alloc<float>(R * 128); k.idx_q = kv.alloc<float>(R * 512); k.idx_proj = kv.alloc<float>(R * 4);
+    k.scores = kv.alloc<float>((size_t) R * I.max_ctx);
+    k.topk = kv.alloc<int32_t>(R * c.indexer_top_k);
+    k.pos = kv.alloc<int32_t>(R);
+    k.topk_scratch = kv.alloc<uint32_t>(INDEXER_TOPK_MBLK_SCRATCH_U32);
+    if (!check_alloc_failures("multi-slot init", I.max_ctx, err)) return false;
+    ENGINE_CUDA_CHECK(cudaMallocHost(&I.ms_host, 16 * sizeof(int32_t)));
+    return true;
+}
+int NemochonkEngine::n_slots() const { return impl_->slots.empty() ? 1 : (int) impl_->slots.size(); }
+void NemochonkEngine::select_slot(int s) { impl_->bind_slot(s); }
+int NemochonkEngine::active_slot() const { return impl_->cur_slot; }
+int NemochonkEngine::slot_cached_prefix(int s, const int32_t * tokens, int n_tokens) const {
+    const auto & I = *impl_;
+    const bool cur = I.slots.empty() || s == I.cur_slot;
+    const auto & ct = cur ? I.cached_tokens : I.slots[(size_t) s].cached_tokens;
+    const auto & cps = cur ? I.checkpoints : I.slots[(size_t) s].checkpoints;
+    int lcp = 0; const int mx = std::min(n_tokens, (int) ct.size());
+    while (lcp < mx && ct[(size_t) lcp] == tokens[lcp]) ++lcp;
+    for (int i = (int) cps.size() - 1; i >= 0; --i) {
+        const int p = cps[(size_t) i].pos;
+        if (p <= lcp && p < n_tokens) return p;
+    }
+    return 0;
+}
+void NemochonkEngine::step_greedy_multi(int B, const int * sl, const int32_t * tokens, const int * pos, int32_t * out) {
+    auto & I = *impl_;
+    // Inside prefill the boost keeper is already running; leave it alone.
+    const bool nested = I.in_hook;
+    if (!nested) I.gpu0_boost.on_decode_begin();
+    for (int b = 0; b < B; ++b) {
+        I.ms_host[b] = tokens[b];
+        I.ms_host[4 + b] = pos[b];
+        auto & h = (sl[b] == I.cur_slot) ? I.tok_hist : I.slots[(size_t) sl[b]].tok_hist;
+        if ((int) h.size() == pos[b]) h.push_back(tokens[b]);
+        else if (pos[b] < (int) h.size()) { h.resize((size_t) pos[b]); h.push_back(tokens[b]); }
+        else h.clear();
+    }
+    for (int r = 0; r < 2; ++r) {
+        cudaSetDevice(I.cards[r].dev_id);
+        cudaMemcpyAsync(I.ms[r].args, I.ms_host, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, I.cards[r].stream);
+    }
+    cudaSetDevice(I.kv.dev_id);
+    cudaMemcpyAsync(I.mskv.pos, I.ms_host + 4, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, I.kv.stream);
+    I.enqueue_ms_body(B, sl, pos);
+    cudaSetDevice(I.cards[0].dev_id);
+    cudaMemcpyAsync(I.ms_host + 8, I.ms[0].arg_ids, (size_t) B * sizeof(int32_t), cudaMemcpyDeviceToHost, I.cards[0].stream);
+    cudaError_t e0 = cudaStreamSynchronize(I.cards[0].stream);
+    cudaSetDevice(I.cards[1].dev_id);
+    cudaError_t e1 = cudaStreamSynchronize(I.cards[1].stream);
+    if (e0 != cudaSuccess || e1 != cudaSuccess) {
+        std::fprintf(stderr, "[nemochonk] multi-slot decode CUDA error: %s / %s\n", cudaGetErrorString(e0), cudaGetErrorString(e1));
+        std::abort();
+    }
+    for (int b = 0; b < B; ++b) out[b] = I.ms_host[8 + b];
+    if (!nested) I.gpu0_boost.on_decode_end();
+}
+void NemochonkEngine::compute_multi_logits(int b, std::vector<float> & out_logits) {
+    const auto & c = impl_->cfg;
+    const int D = c.n_embd, V_half = c.n_vocab / 2;
+    out_logits.resize((size_t) c.n_vocab);
+    for (int r = 0; r < 2; ++r) {
+        auto & cc = impl_->cards[r];
+        cudaSetDevice(cc.dev_id);
+        launch_q8_0_repacked_gemv_f32(cc.output_local.qs2, cc.output_local.d, impl_->ms[r].h_out + (size_t) b * D, cc.d_logits_half,
+                                      V_half, D, 0.0f, false, cc.stream);
+        cudaMemcpyAsync(out_logits.data() + (size_t) r * V_half, cc.d_logits_half, (size_t) V_half * sizeof(float), cudaMemcpyDeviceToHost, cc.stream);
+    }
+    for (int r = 0; r < 2; ++r) { cudaSetDevice(impl_->cards[r].dev_id); cudaStreamSynchronize(impl_->cards[r].stream); }
+}
+void NemochonkEngine::set_prefill_hook(std::function<void(int il, int chunk_tokens)> hook) { impl_->prefill_hook = std::move(hook); }
 
 } // namespace fn::nemochonk

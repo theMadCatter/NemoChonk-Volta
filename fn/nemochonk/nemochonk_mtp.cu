@@ -1697,4 +1697,84 @@ void launch_mxfp4_grouped_moe_verify4(
         partials, out, top_k, D_lat);
 }
 
+
+// ---- Multi-slot row-count variants ----
+template <int NR>
+__global__ void k_q8_0_repacked_gemm_rows_preq_f32(
+        const uint4 * __restrict__ W_qs2, const uint16_t * __restrict__ W_d,
+        const BlockQ8_1 * __restrict__ qx, float * __restrict__ y,
+        int N, int nb, float relu_clamp, bool accum) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+    const size_t row_off = (size_t) row * nb;
+    const uint4 * wq = W_qs2 + row_off * 2;
+    const uint16_t * wd = W_d + row_off;
+    float acc[NR];
+    #pragma unroll
+    for (int b = 0; b < NR; ++b) acc[b] = 0.0f;
+    for (int blk = lane; blk < nb; blk += 32) {
+        const uint4 q0 = __ldg(wq + blk * 2);
+        const uint4 q1 = __ldg(wq + blk * 2 + 1);
+        const float dw = __half2float(__ushort_as_half(__ldg(wd + blk)));
+        #pragma unroll
+        for (int b = 0; b < NR; ++b) {
+            const BlockQ8_1 & xb = qx[(size_t) b * nb + blk];
+            int32_t id = 0;
+            id = __dp4a((int32_t) q0.x, xb.q_lo[0], id);
+            id = __dp4a((int32_t) q0.y, xb.q_lo[1], id);
+            id = __dp4a((int32_t) q0.z, xb.q_lo[2], id);
+            id = __dp4a((int32_t) q0.w, xb.q_lo[3], id);
+            id = __dp4a((int32_t) q1.x, xb.q_hi[0], id);
+            id = __dp4a((int32_t) q1.y, xb.q_hi[1], id);
+            id = __dp4a((int32_t) q1.z, xb.q_hi[2], id);
+            id = __dp4a((int32_t) q1.w, xb.q_hi[3], id);
+            acc[b] = fmaf((float) id, dw * xb.d, acc[b]);
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < NR; ++b) acc[b] = warp_sum(acc[b]);
+    if (lane == 0) {
+        #pragma unroll
+        for (int b = 0; b < NR; ++b) {
+            float v = acc[b];
+            if (relu_clamp > 0.0f) {
+                if (v <= 0.0f) v = 0.0f;
+                else { float t = relu_clamp * tanhf(v * (1.0f / relu_clamp)); v = t * t; }
+            }
+            if (accum) y[(size_t) b * N + row] += v;
+            else       y[(size_t) b * N + row]  = v;
+        }
+    }
+}
+void launch_quant_q8_1_rows(const float * x, BlockQ8_1 * qx, int B, int K, cudaStream_t stream) {
+    const int nb = K / 32;
+    k_quant_q8_1_batch4<<<dim3(nb, B), 32, 0, stream>>>(x, qx, nb);
+}
+void launch_q8_0_repacked_gemm_rows_preq_f32(const uint4 * W_qs2, const uint16_t * W_d, const BlockQ8_1 * qx,
+        float * y, int B, int N, int K, float relu_clamp, bool accum, cudaStream_t stream) {
+    const int nb = K / 32;
+    const int grid = (N + 3) / 4;
+    switch (B) {
+        case 1: k_q8_0_repacked_gemm_rows_preq_f32<1><<<grid, 128, 0, stream>>>(W_qs2, W_d, qx, y, N, nb, relu_clamp, accum); break;
+        case 2: k_q8_0_repacked_gemm_rows_preq_f32<2><<<grid, 128, 0, stream>>>(W_qs2, W_d, qx, y, N, nb, relu_clamp, accum); break;
+        case 3: k_q8_0_repacked_gemm_rows_preq_f32<3><<<grid, 128, 0, stream>>>(W_qs2, W_d, qx, y, N, nb, relu_clamp, accum); break;
+        default: k_q8_0_repacked_gemm4_preq_f32<<<grid, 128, 0, stream>>>(W_qs2, W_d, qx, y, N, nb, relu_clamp, accum); break;
+    }
+}
+void launch_mxfp4_grouped_moe_rows(
+        const uint4 * up_qs, const uint8_t * up_e, const uint4 * dn_qs, const uint8_t * dn_e,
+        const float * lat_in, const int32_t * exp_off, const int32_t * sort_tok,
+        const int32_t * sort_slot, const float * sort_w, BlockQ8_1 * qx, BlockQ8_1 * qh,
+        float * partials, float * out, int B, int top_k, int n_expert, int D_lat, int F_loc,
+        float relu_clamp, cudaStream_t stream) {
+    launch_quant_q8_1_rows(lat_in, qx, B, D_lat, stream);
+    k_mxfp4_v4_up_tiled_s<<<dim3(16, B * top_k), 256, 0, stream>>>(
+        up_qs, up_e, qx, exp_off, sort_tok, qh, F_loc, relu_clamp, n_expert);
+    k_mxfp4_v4_dn_tiled_s<<<dim3(16, B * top_k), 128, 0, stream>>>(
+        dn_qs, dn_e, qh, exp_off, sort_tok, sort_slot, sort_w, partials, top_k, D_lat, F_loc, n_expert);
+    k_mxfp4_v4_reduce_partials<<<dim3((D_lat + 255) / 256, B), 256, 0, stream>>>(partials, out, top_k, D_lat);
+}
+
 } // namespace fn::nemochonk

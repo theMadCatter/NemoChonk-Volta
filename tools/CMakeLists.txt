@@ -15,3 +15,4 @@ llama_add_compile_flags()
 # nemochonk-volta: parity/benchmark tool and the OpenAI-compatible server
 add_subdirectory(fnfl-nemochonk-parity)
 add_subdirectory(fnfl-nemochonk-server)
+add_subdirectory(fnfl-nemochonk-multislot)
