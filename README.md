@@ -212,9 +212,12 @@ Greedy decode on three V100s (TP=2 plus `--kv-gpu`), 4 x 256K slots, tok/s per r
 
 | Context | 1 slot | 2 slots | 3 slots | 4 slots |
 | --- | --- | --- | --- | --- |
-| 512 | 117.3 | 98.2 / 196.4 | 91.1 / 273.2 | 81.8 / 327.0 |
-| 4,096 | 96.4 | 81.0 / 162.1 | 73.0 / 219.0 | 65.5 / 262.2 |
-| 16,384 | 95.5 | 75.3 / 150.7 | 66.6 / 199.7 | 58.9 / 235.6 |
+| 512 | 117.2 | 97.7 / 195.5 | 90.6 / 271.7 | 81.6 / 326.4 |
+| 4,096 | 96.1 | 81.0 / 162.0 | 73.0 / 218.9 | 65.5 / 262.1 |
+| 16,384 | 95.3 | 78.4 / 156.8 | 70.3 / 210.8 | 62.8 / 251.2 |
+
+A mixed batch of 240K, 20K, 5K and 700-token contexts decodes at 59.8 tok/s per request (239.4 aggregate).
+The batched indexer uses a capped, strided grid so that shorter slots do not pay for the longest one.
 
 ### Environment flags and options
 

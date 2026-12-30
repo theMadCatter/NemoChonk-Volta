@@ -1419,7 +1419,7 @@ int main(int argc, char ** argv) {
                 GenMetrics gm;
                 {
                     std::unique_lock<std::mutex> lk(ctx.engine_mtx, std::defer_lock);
-                if (!ctx.sched) lk.lock();
+                    if (!ctx.sched) lk.lock();
                     gm = run_generation(ctx, prompt_toks, sp, [&](int32_t tok) -> bool {
                         if (tok == TOK_THINK_OPEN) {
                             st = ST_THINK;
@@ -1723,7 +1723,7 @@ int main(int argc, char ** argv) {
                 GenMetrics gm;
                 {
                     std::unique_lock<std::mutex> lk(ctx.engine_mtx, std::defer_lock);
-                if (!ctx.sched) lk.lock();
+                    if (!ctx.sched) lk.lock();
                     gm = run_generation(ctx, prompt_toks, sp, [&](int32_t tok) -> bool {
                         utf8_buf += ctx.token_to_piece(tok, false);
                         std::string valid = pop_valid_utf8(utf8_buf, false);

@@ -2643,7 +2643,7 @@ __global__ void k_ms_indexer_scores(
         int max_ctx, int top_k, int idx_heads, int d_idx) {
     const int ms_b = blockIdx.y;
     const int n_kv = rows.pos[ms_b] + 1;
-    if (n_kv <= top_k) return;
+    if (n_kv <= top_k || (int) blockIdx.x * 8 >= n_kv) return;
     const float * __restrict__ q_idx = q_batch + (size_t) ms_b * 512;
     const float * __restrict__ proj_raw = w_batch + (size_t) ms_b * 4;
     const half * __restrict__ idx_k_cache = rows.ik[ms_b];
@@ -2660,8 +2660,7 @@ __global__ void k_ms_indexer_scores(
     }
     __syncthreads();
 
-    const int t = blockIdx.x * 8 + warp;
-    if (t >= n_kv) return;
+    for (int t = blockIdx.x * 8 + warp; t < n_kv; t += gridDim.x * 8) {
 
     const half * kt = idx_k_cache + (size_t) t * d_idx;
     // Chinook-inspired vectorized LDG.64 (uint2) load: 4 contiguous FP16 elements per lane
@@ -2681,6 +2680,7 @@ __global__ void k_ms_indexer_scores(
         if (lane == 0) total = __fmaf_rn(fmaxf(dot, 0.0f), s_w[h], total);
     }
     if (lane == 0) scores_out[t] = total;
+    }
 }
 
 
@@ -2807,7 +2807,10 @@ void launch_ms_indexer_scores(const float * q_batch, const float * w_batch, MsKv
     int mx = 0;
     for (int b = 0; b < B; ++b) if (rows.pos[b] + 1 > mx) mx = rows.pos[b] + 1;
     if (mx <= top_k) return;
-    k_ms_indexer_scores<<<dim3((mx + 7) / 8, B), 256, 0, stream>>>(q_batch, w_batch, rows, scores_batch, max_ctx, top_k, 4, 128);
+    // Capped, strided grid: shorter rows must not pay for thousands of empty blocks sized by the longest row.
+    int nbk = (mx + 7) / 8;
+    if (nbk > 1024) nbk = 1024;
+    k_ms_indexer_scores<<<dim3(nbk, B), 256, 0, stream>>>(q_batch, w_batch, rows, scores_batch, max_ctx, top_k, 4, 128);
 }
 void launch_ms_mqa_decode(const float * dsa_proj_batch, MsKvRows rows, const int32_t * topk_batch, float * out_batch,
                           int B, int n_head_local, int top_k, cudaStream_t stream) {
